@@ -1,0 +1,2997 @@
+diff --git a/server/render_context.c b/server/render_context.c
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -6,6 +6,8 @@
+ #include "render_context.h"
+ 
+ #include <sys/mman.h>
++
++#include "android_ahb.h"
+ 
+ #include "util/u_thread.h"
+ #include "virgl_util.h"
+@@ -96,7 +98,7 @@
+       }
+ 
+       struct AHardwareBuffer *ahb = NULL;
+-      if (AHardwareBuffer_recvHandleFromUnixSocket(ctx->socket.fd, &ahb)) {
++      if (virgl_ahb_recv_from_socket(ctx->socket.fd, &ahb)) {
+          render_log("failed to receive AHB for res %u", req->res_id);
+          return false;
+       }
+@@ -146,7 +148,7 @@
+       assert(reply.fd_type == VIRGL_RESOURCE_FD_INVALID && res_fd < 0);
+       reply.has_ahb = true;
+       ok = render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
+-      if (ok && AHardwareBuffer_sendHandleToUnixSocket(ahb, ctx->socket.fd)) {
++      if (ok && virgl_ahb_send_to_socket(ahb, ctx->socket.fd)) {
+          render_log("failed to send AHB for res %u", req->res_id);
+          ok = false;
+       }
+diff --git a/src/android_ahb.c b/src/android_ahb.c
+new file mode 100644
+--- /dev/null
++++ b/src/android_ahb.c
+@@ -0,0 +1,63 @@
++/*
++ * Copyright 2026 Mesa Vulkan virtio driver
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#ifdef __ANDROID__
++
++#include <dlfcn.h>
++
++#include "android_ahb.h"
++#include "virgl_util.h"
++
++typedef int (*ahb_send_handle_fn)(const AHardwareBuffer *buf, int socket_fd);
++typedef int (*ahb_recv_handle_fn)(int socket_fd, AHardwareBuffer **buf);
++
++static void *
++ahb_lookup(const char *name)
++{
++   static void *libandroid;
++   static bool tried;
++
++   if (!tried) {
++      tried = true;
++      /* dlopen() rather than a DT_NEEDED entry: the GPU driver namespace
++       * Android builds for replacement drivers does not expose libandroid.so.
++       */
++      libandroid = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
++      if (!libandroid)
++         libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++   }
++
++   return libandroid ? dlsym(libandroid, name) : NULL;
++}
++
++int
++virgl_ahb_send_to_socket(const AHardwareBuffer *buf, int socket_fd)
++{
++   ahb_send_handle_fn fn = (ahb_send_handle_fn)ahb_lookup(
++      "AHardwareBuffer_sendHandleToUnixSocket");
++
++   if (!fn)
++      return -1;
++
++   return fn(buf, socket_fd);
++}
++
++int
++virgl_ahb_recv_from_socket(int socket_fd, AHardwareBuffer **buf)
++{
++   ahb_recv_handle_fn fn = (ahb_recv_handle_fn)ahb_lookup(
++      "AHardwareBuffer_recvHandleFromUnixSocket");
++
++   if (!fn)
++      return -1;
++
++   return fn(socket_fd, buf);
++}
++
++#endif /* __ANDROID__ */
+diff --git a/src/android_ahb.h b/src/android_ahb.h
+new file mode 100644
+--- /dev/null
++++ b/src/android_ahb.h
+@@ -0,0 +1,23 @@
++/*
++ * Copyright 2026 Mesa Vulkan virtio driver
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef ANDROID_AHB_H
++#define ANDROID_AHB_H
++
++#ifdef __ANDROID__
++
++#include <android/hardware_buffer.h>
++
++/* libandroid.so is not reachable from the isolated linker namespace that
++ * Android GPU driver loaders create, so linking it directly makes the driver
++ * fail to load there.  Resolve the two socket helpers at runtime instead and
++ * fail the resource transfer when they are unavailable.
++ */
++int virgl_ahb_send_to_socket(const AHardwareBuffer *buf, int socket_fd);
++int virgl_ahb_recv_from_socket(int socket_fd, AHardwareBuffer **buf);
++
++#endif /* __ANDROID__ */
++
++#endif /* ANDROID_AHB_H */
+diff --git a/src/mesa/util/u_hash_table.c b/src/mesa/util/u_hash_table.c
+--- a/src/mesa/util/u_hash_table.c
++++ b/src/mesa/util/u_hash_table.c
+@@ -1,5 +1,4 @@
+-/**************************************************************************
+- *
++/*
+  * Copyright 2008 VMware, Inc.
+  * All Rights Reserved.
+  *
+@@ -19,70 +18,126 @@
+  * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+  * IN NO EVENT SHALL VMWARE AND/OR ITS SUPPLIERS BE LIABLE FOR
+- * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+- * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+- * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
++ * CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
++ * THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  *
+  **************************************************************************/
+ 
+ /**
+  * @file
+  * General purpose hash table implementation.
+- * 
+- * Just uses the cso_hash for now, but it might be better switch to a linear 
+- * probing hash table implementation at some point -- as it is said they have 
+- * better lookup and cache performance and it appears to be possible to write 
+- * a lock-free implementation of such hash tables . 
+- * 
++ *
++ * Self-contained open-addressing table.  virglrenderer and Mesa are both
++ * linked into this driver and each brings its own hash table with a different
++ * struct layout, so this file must not depend on either: any accessor paired
++ * with the wrong creator walks off the end of the other one's storage.
++ *
+  * @author José Fonseca <jfonseca@vmware.com>
+  */
+ 
+ #include <assert.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "pipe/p_compiler.h"
+ #include "util/u_pointer.h"
+ #include "util/u_hash_table.h"
+-#include "util/hash_table.h"
+-#include "util/ralloc.h"
+-
++
++#define VIRGL_HT_INITIAL_CAPACITY 16
++#define VIRGL_HT_LOAD_NUM 3
++#define VIRGL_HT_LOAD_DEN 4
++
++struct virgl_ht_entry {
++   void *key;
++   void *value;
++};
+ 
+ struct util_hash_table
+ {
+-   struct hash_table table;
+-   
++   struct virgl_ht_entry *entries;
++   unsigned capacity;
++   unsigned count;
++
++   uint32_t (*hash)(const void *key);
++   bool (*equal)(const void *key1, const void *key2);
++
+    /** free value */
+    void (*destroy)(void *value);
+ };
+ 
++static void
++virgl_ht_insert_entry(struct util_hash_table *ht,
++                      struct virgl_ht_entry *entries,
++                      unsigned capacity,
++                      void *key,
++                      void *value)
++{
++   unsigned i = ht->hash(key) & (capacity - 1);
++
++   while (entries[i].key)
++      i = (i + 1) & (capacity - 1);
++
++   entries[i].key = key;
++   entries[i].value = value;
++}
++
++static bool
++virgl_ht_grow(struct util_hash_table *ht)
++{
++   const unsigned new_capacity = ht->capacity * 2;
++   struct virgl_ht_entry *new_entries =
++      calloc(new_capacity, sizeof(*new_entries));
++
++   if (!new_entries)
++      return false;
++
++   for (unsigned i = 0; i < ht->capacity; i++) {
++      if (ht->entries[i].key)
++         virgl_ht_insert_entry(ht, new_entries, new_capacity,
++                               ht->entries[i].key, ht->entries[i].value);
++   }
++
++   free(ht->entries);
++   ht->entries = new_entries;
++   ht->capacity = new_capacity;
++
++   return true;
++}
++
+ struct util_hash_table *
+-util_hash_table_create(uint32_t (*hash)(const void *key),
+-                       bool (*equal)(const void *key1, const void *key2),
+-                       void (*destroy)(void *value))
++virgl_hash_table_create(uint32_t (*hash)(const void *key),
++                        bool (*equal)(const void *key1, const void *key2),
++                        void (*destroy)(void *value))
+ {
+    struct util_hash_table *ht;
+-   
+-   ht = ralloc(NULL, struct util_hash_table);
+-   if(!ht)
+-      return NULL;
+-   
+-   if (!_mesa_hash_table_init(&ht->table, ht, hash, equal)) {
+-      ralloc_free(ht);
+-      return NULL;
+-   }
+-   
++
++   if (!hash || !equal)
++      return NULL;
++
++   ht = calloc(1, sizeof(*ht));
++   if (!ht)
++      return NULL;
++
++   ht->entries = calloc(VIRGL_HT_INITIAL_CAPACITY, sizeof(*ht->entries));
++   if (!ht->entries) {
++      free(ht);
++      return NULL;
++   }
++
++   ht->capacity = VIRGL_HT_INITIAL_CAPACITY;
++   ht->hash = hash;
++   ht->equal = equal;
+    ht->destroy = destroy;
+-   
++
+    return ht;
+ }
+ 
+ enum pipe_error
+-util_hash_table_set(struct util_hash_table *ht,
+-                    void *key,
+-                    void *value)
+-{
+-   uint32_t key_hash;
+-   struct hash_entry *item;
+-
++virgl_hash_table_set(struct util_hash_table *ht,
++                     void *key,
++                     void *value)
++{
+    assert(ht);
+    if (!ht)
+       return PIPE_ERROR_BAD_INPUT;
+@@ -90,29 +145,35 @@
+    if (!key)
+       return PIPE_ERROR_BAD_INPUT;
+ 
+-   key_hash = ht->table.key_hash_function(key);
+-
+-   item = _mesa_hash_table_search_pre_hashed(&ht->table, key_hash, key);
+-   if(item) {
+-      ht->destroy(item->data);
+-      item->data = value;
+-      return PIPE_OK;
+-   }
+-
+-   item = _mesa_hash_table_insert_pre_hashed(&ht->table, key_hash, key, value);
+-   if(!item)
+-      return PIPE_ERROR_OUT_OF_MEMORY;
++   unsigned i = ht->hash(key) & (ht->capacity - 1);
++
++   while (ht->entries[i].key) {
++      if (ht->equal(ht->entries[i].key, key)) {
++         if (ht->destroy)
++            ht->destroy(ht->entries[i].value);
++         ht->entries[i].value = value;
++         return PIPE_OK;
++      }
++      i = (i + 1) & (ht->capacity - 1);
++   }
++
++   if ((ht->count + 1) * VIRGL_HT_LOAD_DEN >
++       ht->capacity * VIRGL_HT_LOAD_NUM) {
++      if (!virgl_ht_grow(ht))
++         return PIPE_ERROR_OUT_OF_MEMORY;
++   }
++
++   virgl_ht_insert_entry(ht, ht->entries, ht->capacity, key, value);
++   ht->count++;
+ 
+    return PIPE_OK;
+ }
+ 
+ 
+ void *
+-util_hash_table_get(struct util_hash_table *ht,
+-                    void *key)
+-{
+-   struct hash_entry *item;
+-
++virgl_hash_table_get(struct util_hash_table *ht,
++                     void *key)
++{
+    assert(ht);
+    if (!ht)
+       return NULL;
+@@ -120,20 +181,26 @@
+    if (!key)
+       return NULL;
+ 
+-   item = _mesa_hash_table_search(&ht->table, key);
+-   if(!item)
+-      return NULL;
+-
+-   return item->data;
++   unsigned i = ht->hash(key) & (ht->capacity - 1);
++   const unsigned start = i;
++
++   while (ht->entries[i].key) {
++      if (ht->equal(ht->entries[i].key, key))
++         return ht->entries[i].value;
++
++      i = (i + 1) & (ht->capacity - 1);
++      if (i == start)
++         break;
++   }
++
++   return NULL;
+ }
+ 
+ 
+ void
+-util_hash_table_remove(struct util_hash_table *ht,
+-                       void *key)
+-{
+-   struct hash_entry *item;
+-
++virgl_hash_table_remove(struct util_hash_table *ht,
++                        void *key)
++{
+    assert(ht);
+    if (!ht)
+       return;
+@@ -141,42 +208,87 @@
+    if (!key)
+       return;
+ 
+-   item = _mesa_hash_table_search(&ht->table, key);
+-   if (!item)
+-      return;
+-
+-   ht->destroy(item->data);
+-   _mesa_hash_table_remove(&ht->table, item);
+-}
+-
+-
+-void 
+-util_hash_table_clear(struct util_hash_table *ht)
+-{
+-   assert(ht);
+-   if (!ht)
+-      return;
+-
+-   hash_table_foreach(&ht->table, item) {
+-      ht->destroy(item->data);
+-   }
+-
+-   _mesa_hash_table_clear(&ht->table, NULL);
++   unsigned i = ht->hash(key) & (ht->capacity - 1);
++   const unsigned start = i;
++
++   while (ht->entries[i].key) {
++      if (ht->equal(ht->entries[i].key, key))
++         break;
++
++      i = (i + 1) & (ht->capacity - 1);
++      if (i == start)
++         return;
++   }
++
++   if (!ht->entries[i].key)
++      return;
++
++   if (ht->destroy)
++      ht->destroy(ht->entries[i].value);
++
++   /* Backward-shift deletion keeps probe sequences intact without tombstones. */
++   unsigned j = i;
++   while (1) {
++      ht->entries[i].key = NULL;
++      ht->entries[i].value = NULL;
++      ht->count--;
++
++      unsigned k = (j + 1) & (ht->capacity - 1);
++      if (!ht->entries[k].key)
++         return;
++
++      const unsigned ideal = ht->hash(ht->entries[k].key) & (ht->capacity - 1);
++
++      /* Move entry k into the hole at j unless its ideal slot lies in the
++       * cyclic interval (j, k].
++       */
++      const bool stays =
++         (j <= k) ? (j < ideal && ideal <= k) : (j < ideal || ideal <= k);
++
++      if (stays)
++         return;
++
++      ht->entries[j] = ht->entries[k];
++      j = k;
++   }
++}
++
++
++void
++virgl_hash_table_clear(struct util_hash_table *ht)
++{
++   assert(ht);
++   if (!ht)
++      return;
++
++   if (ht->destroy) {
++      for (unsigned i = 0; i < ht->capacity; i++) {
++         if (ht->entries[i].key)
++            ht->destroy(ht->entries[i].value);
++      }
++   }
++
++   memset(ht->entries, 0, ht->capacity * sizeof(*ht->entries));
++   ht->count = 0;
+ }
+ 
+ 
+ enum pipe_error
+-util_hash_table_foreach(struct util_hash_table *ht,
+-                     enum pipe_error (*callback)
+-                        (void *key, void *value, void *data),
+-                     void *data)
++virgl_hash_table_foreach(struct util_hash_table *ht,
++                         enum pipe_error (*callback)
++                         (void *key, void *value, void *data),
++                         void *data)
+ {
+    assert(ht);
+    if (!ht)
+       return PIPE_ERROR_BAD_INPUT;
+ 
+-   hash_table_foreach(&ht->table, item) {
+-      enum pipe_error result = callback((void *)item->key, item->data, data);
++   for (unsigned i = 0; i < ht->capacity; i++) {
++      if (!ht->entries[i].key)
++         continue;
++
++      enum pipe_error result = callback(ht->entries[i].key,
++                                        ht->entries[i].value, data);
+       if (result != PIPE_OK)
+          return result;
+    }
+@@ -186,15 +298,13 @@
+ 
+ 
+ void
+-util_hash_table_destroy(struct util_hash_table *ht)
+-{
+-   assert(ht);
+-   if (!ht)
+-      return;
+-
+-   hash_table_foreach(&ht->table, item) {
+-      ht->destroy(item->data);
+-   }
+-
+-   ralloc_free(ht);
+-}
++virgl_hash_table_destroy(struct util_hash_table *ht)
++{
++   assert(ht);
++   if (!ht)
++      return;
++
++   virgl_hash_table_clear(ht);
++   free(ht->entries);
++   free(ht);
++}
+diff --git a/src/mesa/util/u_hash_table.h b/src/mesa/util/u_hash_table.h
+--- a/src/mesa/util/u_hash_table.h
++++ b/src/mesa/util/u_hash_table.h
+@@ -51,45 +51,44 @@
+ struct util_hash_table;
+ 
+ 
+-/**
+- * Create an hash table.
+- * 
+- * @param hash hash function
+- * @param compare should return 0 for two equal keys.
++/* These symbols deliberately avoid the util_hash_table_ prefix: Mesa ships
++ * its own util_hash_table_get/foreach in libmesa_util.a, and with both linked
++ * into one image the linker would pair this wrapper's storage with Mesa's
++ * accessors, which expect a bare struct hash_table there.
+  */
+ struct util_hash_table *
+-util_hash_table_create(uint32_t (*hash)(const void *key),
+-                       bool (*equal)(const void *key1, const void *key2),
+-                       void (*destroy)(void *value));
++virgl_hash_table_create(uint32_t (*hash)(const void *key),
++                        bool (*equal)(const void *key1, const void *key2),
++                        void (*destroy)(void *value));
+ 
+ 
+ enum pipe_error
+-util_hash_table_set(struct util_hash_table *ht,
+-                    void *key,
+-                    void *value);
++virgl_hash_table_set(struct util_hash_table *ht,
++                     void *key,
++                     void *value);
+ 
+ void *
+-util_hash_table_get(struct util_hash_table *ht,
+-                    void *key);
++virgl_hash_table_get(struct util_hash_table *ht,
++                     void *key);
+ 
+ 
+ void
+-util_hash_table_remove(struct util_hash_table *ht,
+-                       void *key);
++virgl_hash_table_remove(struct util_hash_table *ht,
++                        void *key);
+ 
+ 
+ void
+-util_hash_table_clear(struct util_hash_table *ht);
++virgl_hash_table_clear(struct util_hash_table *ht);
+ 
+ 
+ enum pipe_error
+-util_hash_table_foreach(struct util_hash_table *ht,
+-                        enum pipe_error (*callback)
+-                        (void *key, void *value, void *data),
+-                        void *data);
++virgl_hash_table_foreach(struct util_hash_table *ht,
++                         enum pipe_error (*callback)
++                         (void *key, void *value, void *data),
++                         void *data);
+ 
+ void
+-util_hash_table_destroy(struct util_hash_table *ht);
++virgl_hash_table_destroy(struct util_hash_table *ht);
+ 
+ 
+ #ifdef __cplusplus
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -36,6 +36,10 @@
+    'virgl_resource.c',
+    'virgl_util.c',
+ ]
++
++if with_host_android
++   virgl_sources += ['android_ahb.c']
++endif
+ 
+ vrend_sources = [
+    'vrend/vrend_blitter.c',
+@@ -283,7 +287,7 @@
+ 
+ libvirgl = static_library(
+    'virgl',
+-   virgl_sources,
++   virgl_sources + virglrenderer_sources,
+    include_directories: [inc_gallium, inc_configuration, 'venus', 'drm'],
+    dependencies : [virgl_depends, drm_uapi_dep],
+    objc_args : ['-fno-objc-arc'],
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -10,6 +10,8 @@
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++
++#include "android_ahb.h"
+ 
+ #include "server/render_protocol.h"
+ #include "util/anon_file.h"
+@@ -129,7 +131,8 @@
+       if (!proxy_fence_is_signaled(fence, timeline->cur_seqno) && !force_retire_all)
+          return false;
+ 
+-      ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
++      if (ctx->base.fence_retire)
++         ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
+ 
+       list_del(&fence->head);
+       proxy_context_free_fence(ctx, fence);
+@@ -393,7 +396,7 @@
+          proxy_socket_shutdown(&ctx->socket);
+          return -1;
+       }
+-      if (AHardwareBuffer_recvHandleFromUnixSocket(ctx->socket.fd, &blob->ahb)) {
++      if (virgl_ahb_recv_from_socket(ctx->socket.fd, &blob->ahb)) {
+          proxy_log("failed to receive AHB for blob %" PRIu64, blob_id);
+          proxy_socket_shutdown(&ctx->socket);
+          return -1;
+@@ -503,7 +506,7 @@
+          proxy_log("failed to attach AHB res %d", res_id);
+          return;
+       }
+-      if (AHardwareBuffer_sendHandleToUnixSocket(res->ahb, ctx->socket.fd)) {
++      if (virgl_ahb_send_to_socket(res->ahb, ctx->socket.fd)) {
+          proxy_socket_shutdown(&ctx->socket);
+          proxy_log("failed to send AHB for res %d", res_id);
+          return;
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -8,6 +8,12 @@
+ #include <sys/mman.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++void vtest_ahb_register(uint32_t res_id, void *ahb, void *ptr);
++void vtest_ahb_unregister(uint32_t res_id);
++#endif
+ 
+ #include "util/anon_file.h"
+ #include "vn_protocol_renderer_dispatches.h"
+@@ -193,6 +199,10 @@
+       close(res->u.fd);
+    else if (res->u.data)
+       munmap(res->u.data, res->size);
++#ifdef __ANDROID__
++   if (res->ahb)
++      AHardwareBuffer_release(res->ahb);
++#endif
+    free(res);
+ }
+ 
+@@ -237,6 +247,7 @@
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->ahb = NULL;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -369,6 +380,22 @@
+ 
+    *out_blob = blob;
+ 
++#ifdef __ANDROID__
++   if (mem->ahb) {
++      void *ptr = NULL;
++      if (AHardwareBuffer_lock(mem->ahb,
++                               AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
++                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY,
++                               -1, NULL, &ptr) == 0 &&
++          ptr) {
++         vtest_ahb_register(res_id, (void *)mem->ahb, ptr);
++         vkr_log("ahb: locked %p for res %u", ptr, res_id);
++      } else {
++         vkr_log("ahb: AHardwareBuffer_lock failed (%s)", strerror(errno));
++      }
++   }
++#endif
++
+    return true;
+ }
+ 
+@@ -403,12 +430,47 @@
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+ }
+ 
++bool
++vkr_context_import_resource_ahb(struct vkr_context *ctx,
++                                uint32_t res_id,
++                                struct AHardwareBuffer *ahb,
++                                uint64_t size)
++{
++#ifdef __ANDROID__
++   assert(!vkr_context_get_resource(ctx, res_id));
++
++   struct vkr_resource *res = malloc(sizeof(*res));
++   if (!res)
++      return false;
++
++   res->res_id = res_id;
++   res->fd_type = VIRGL_RESOURCE_FD_INVALID;
++   res->size = size;
++   res->fd_valid = false;
++   res->u.data = NULL;
++   res->ahb = ahb;
++
++   if (!vkr_context_add_resource(ctx, res)) {
++      free(res);
++      return false;
++   }
++
++   return true;
++#else
++   return false;
++#endif
++}
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+    struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+    if (!res)
+       return;
++
++#ifdef __ANDROID__
++   vtest_ahb_unregister(res_id);
++#endif
+ 
+    if (!vkr_cs_encoder_check_stream(&ctx->encoder, res))
+       vkr_context_set_fatal(ctx);
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -37,6 +37,9 @@
+    } u;
+ 
+    size_t size;
++
++   /* non-NULL when the resource is an imported AHardwareBuffer */
++   struct AHardwareBuffer *ahb;
+ };
+ 
+ static inline bool
+@@ -152,6 +155,12 @@
+                             int fd,
+                             uint64_t size);
+ 
++bool
++vkr_context_import_resource_ahb(struct vkr_context *ctx,
++                                uint32_t res_id,
++                                struct AHardwareBuffer *ahb,
++                                uint64_t size);
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+ 
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -135,6 +135,7 @@
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
++   ext_count += physical_dev->ANDROID_external_memory_android_hardware_buffer;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -161,6 +162,8 @@
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
++      if (physical_dev->ANDROID_external_memory_android_hardware_buffer)
++         exts[ext_count++] = "VK_ANDROID_external_memory_android_hardware_buffer";
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -22,6 +22,22 @@
+ #include "vkr_device_memory_gen.h"
+ #include "vkr_physical_device.h"
+ 
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++#include <fcntl.h>
++#include "vulkan/vulkan_android.h"
++
++struct vkr_native_handle {
++   int version;
++   int numFds;
++   int numInts;
++   int data[];
++};
++
++extern const struct vkr_native_handle *
++AHardwareBuffer_getNativeHandle(const AHardwareBuffer *buffer);
++#endif
++
+ struct vkr_blob_mem_info {
+    VkImportMemoryFdInfoKHR fd;
+    void *gbm_bo;
+@@ -31,6 +47,9 @@
+    struct vkr_shm *shm;
+ 
+    VkExportMemoryAllocateInfo export;
++
++   struct AHardwareBuffer *ahb;
++   VkImportAndroidHardwareBufferInfoANDROID ahb_import;
+ 
+    uint32_t valid_fd_types;
+ };
+@@ -86,12 +105,17 @@
+    const VkResult result = vk->GetMemoryFdPropertiesKHR(
+       dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dmabuf_fd,
+       &fd_props);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      vkr_log("GetMemoryFdPropertiesKHR failed 0x%x", result);
+       return result;
+-
++   }
++
++   vkr_log("dma_buf fd props: typeBits=0x%x requested idx=%u", fd_props.memoryTypeBits,
++           alloc_info->memoryTypeIndex);
+    vkr_physical_device_mem_type_spoof(dev->physical_device, &fd_props.memoryTypeBits);
+    alloc_info->memoryTypeIndex = vkr_select_mem_type_index(
+       dev->physical_device, fd_props.memoryTypeBits, alloc_info->memoryTypeIndex, 0);
++   vkr_log("dma_buf mem type chosen: %u", alloc_info->memoryTypeIndex);
+    return VK_SUCCESS;
+ }
+ 
+@@ -460,6 +484,25 @@
+       return false;
+    }
+ 
++#ifdef __ANDROID__
++   if (res->ahb) {
++      if (!physical_dev->ANDROID_external_memory_android_hardware_buffer)
++         return false;
++
++      AHardwareBuffer_acquire(res->ahb);
++      local_info->ahb = res->ahb;
++      local_info->ahb_import = (VkImportAndroidHardwareBufferInfoANDROID){
++         .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++         .pNext = res_info->pNext,
++         .buffer = res->ahb,
++      };
++      vkr_pnext_set_next(prev_of_res_info, &local_info->ahb_import);
++      vkr_log("ahb: import resource %u via VkImportAndroidHardwareBufferInfoANDROID",
++              res->res_id);
++      return true;
++   }
++#endif
++
+    if (!res->fd_valid)
+       return false;
+ 
+@@ -548,6 +591,99 @@
+ 
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ }
++
++#ifdef __ANDROID__
++/* Mali's dma-buf export is not CPU-mappable (mmap returns ENODEV), but guest
++ * host-visible memory is mmap'ed directly.  Allocate a gralloc buffer instead,
++ * import its dma-buf into the host Vulkan device and hand the same dma-buf to
++ * the guest.
++ */
++static VkResult
++vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
++                                   VkMemoryAllocateInfo *alloc_info,
++                                   struct vkr_blob_mem_info *local_info)
++{
++   if (!alloc_info->allocationSize || alloc_info->allocationSize > UINT32_MAX)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   const uint32_t alloc_size = align(alloc_info->allocationSize, getpagesize());
++   AHardwareBuffer_Desc desc = {
++      .width = alloc_size,
++      .height = 1,
++      .layers = 1,
++      .format = AHARDWAREBUFFER_FORMAT_BLOB,
++      .usage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
++               AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
++               AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
++   };
++
++   AHardwareBuffer *ahb = NULL;
++   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
++      vkr_log("ahb: AHardwareBuffer_allocate(%u) failed", alloc_size);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   const struct vkr_native_handle *nh = AHardwareBuffer_getNativeHandle(ahb);
++   if (!nh || nh->numFds < 1 || nh->data[0] < 0) {
++      vkr_log("ahb: no dma-buf fd");
++      AHardwareBuffer_release(ahb);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   const int fd = os_dupfd_cloexec(nh->data[0]);
++   if (fd < 0) {
++      vkr_log("ahb: fd dup failed (%s)", strerror(errno));
++      AHardwareBuffer_release(ahb);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   const VkResult result = vkr_select_dma_buf_mem_type_index(dev, fd, alloc_info);
++   if (result != VK_SUCCESS) {
++      close(fd);
++      AHardwareBuffer_release(ahb);
++      return result;
++   }
++
++   /* The imported fd is alloc_size bytes; the driver validates the imported
++    * size against allocationSize, so keep the two in sync.
++    */
++   alloc_info->allocationSize = alloc_size;
++
++   local_info->ahb = ahb;
++   if (dev->physical_device->ANDROID_external_memory_android_hardware_buffer) {
++      /* Prefer the Android-specific AHB import: the generic dma-buf fd import
++       * is rejected by Mali with VK_ERROR_OUT_OF_DEVICE_MEMORY.
++       */
++      close(fd);
++      local_info->ahb_import = (VkImportAndroidHardwareBufferInfoANDROID){
++         .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++         .pNext = alloc_info->pNext,
++         .buffer = ahb,
++      };
++      alloc_info->pNext = &local_info->ahb_import;
++      vkr_log("ahb: import via VkImportAndroidHardwareBufferInfoANDROID");
++   } else {
++      local_info->fd = (VkImportMemoryFdInfoKHR){
++         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++         .pNext = alloc_info->pNext,
++         .fd = fd,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      };
++      alloc_info->pNext = &local_info->fd;
++   }
++   /* Keep any VkMemoryDedicatedAllocateInfo from the guest: AHB import needs
++    * it (mirrors Mesa's vn_android path).  Only ZERO_INITIALIZE is illegal
++    * together with an import.
++    */
++   VkMemoryAllocateFlagsInfo *alloc_flags_info = vkr_find_struct(
++      alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
++   if (alloc_flags_info)
++      alloc_flags_info->flags &= ~VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
++   local_info->valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;
++   vkr_log("ahb: imported %u bytes as dma-buf", alloc_size);
++   return VK_SUCCESS;
++}
++#endif
+ 
+ static VkResult
+ vkr_fix_mappable_info(struct vkr_device *dev,
+@@ -570,6 +706,15 @@
+    const bool use_host_ptr_import =
+       physical_dev->EXT_external_memory_host && (!support_export || VKR_DEBUG(HOST_PTR));
+ 
++#ifdef __ANDROID__
++   if (support_export) {
++      VkResult ahb_res =
++         vkr_fix_alloc_info_with_ahb_import(dev, alloc_info, local_info);
++      if (ahb_res == VK_SUCCESS)
++         return VK_SUCCESS;
++   }
++#endif
++
+    if (force_udmabuf_import)
+       return vkr_fix_alloc_info_with_udmabuf_import(dev, alloc_info, local_info);
+ 
+@@ -689,12 +834,21 @@
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      vkr_log("vkAllocateMemory failed: ret=0x%x ahb=%p size=%" PRIu64 " idx=%u",
++              args->ret, (void *)blob_info.ahb, alloc_info->allocationSize,
++              alloc_info->memoryTypeIndex);
++      for (const VkBaseInStructure *s = alloc_info->pNext; s; s = s->pNext)
++         vkr_log("  pNext sType=%d", (int)s->sType);
+       if (blob_info.fd.fd >= 0)
+          close(blob_info.fd.fd);
+       if (blob_info.gbm_bo)
+          vkr_gbm_bo_destroy(blob_info.gbm_bo);
+       if (blob_info.udmabuf_fd >= 0)
+          close(blob_info.udmabuf_fd);
++#ifdef __ANDROID__
++      if (blob_info.ahb)
++         AHardwareBuffer_release(blob_info.ahb);
++#endif
+       vkr_shm_destroy(blob_info.shm);
+       return;
+    }
+@@ -706,6 +860,7 @@
+    mem->udmabuf_fd = blob_info.udmabuf_fd;
+    mem->gbm_bo = blob_info.gbm_bo;
+    mem->shm = blob_info.shm;
++   mem->ahb = blob_info.ahb;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = alloc_info->memoryTypeIndex;
+ }
+@@ -862,6 +1017,10 @@
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+       close(mem->udmabuf_fd);
++#ifdef __ANDROID__
++   if (mem->ahb)
++      AHardwareBuffer_release(mem->ahb);
++#endif
+ }
+ 
+ bool
+@@ -871,6 +1030,9 @@
+                               struct virgl_context_blob *out_blob)
+ {
+    TRACE_FUNC();
++
++   vkr_log("export blob: size=%" PRIu64 " flags=0x%x ahb=%p valid_fd_types=0x%x",
++           blob_size, blob_flags, (void *)mem->ahb, mem->valid_fd_types);
+ 
+    /* a memory can only be exported once; we don't want two resources to point
+     * to the same storage.
+@@ -954,6 +1116,39 @@
+    }
+ 
+    int fd;
++#ifdef __ANDROID__
++   if (mem->ahb) {
++      const struct vkr_native_handle *nh = AHardwareBuffer_getNativeHandle(mem->ahb);
++      const int base_fd = (nh && nh->numFds > 0) ? nh->data[0] : -1;
++      fd = base_fd >= 0 ? os_dupfd_cloexec(base_fd) : -1;
++      if (fd < 0) {
++         vkr_log("mem ahb fd dup failed (%s)", strerror(errno));
++         return false;
++      }
++      /* gralloc hands out a read-only fd; mmap(PROT_WRITE) on it fails with
++       * EACCES.  Reopen the same dma-buf with O_RDWR when that happens.
++       */
++      const int fl = fcntl(fd, F_GETFL);
++      vkr_log("ahb fd access mode: 0x%x", fl >= 0 ? (fl & O_ACCMODE) : -1);
++      if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) {
++         char proc_path[64];
++         snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", base_fd);
++         const int rw_fd = open(proc_path, O_RDWR | O_CLOEXEC);
++         if (rw_fd >= 0) {
++            close(fd);
++            fd = rw_fd;
++            vkr_log("ahb fd reopened O_RDWR");
++         } else {
++            vkr_log("ahb fd reopen O_RDWR failed: %s", strerror(errno));
++         }
++      }
++      void *probe = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      vkr_log("ahb export probe: %s",
++              probe == MAP_FAILED ? strerror(errno) : "mmap ok");
++      if (probe != MAP_FAILED)
++         munmap(probe, 4096);
++   } else
++#endif
+    if (mem->udmabuf_fd >= 0) {
+       fd = os_dupfd_cloexec(mem->udmabuf_fd);
+       if (fd < 0) {
+@@ -984,13 +1179,24 @@
+    }
+ 
+    if (fd_type == VIRGL_RESOURCE_FD_DMABUF) {
+-      const off_t dma_buf_size = lseek(fd, 0, SEEK_END);
+-      if (dma_buf_size < 0 || (uint64_t)dma_buf_size < blob_size) {
+-         vkr_log("mem dma_buf_size %lld < blob_size %" PRIu64, (long long)dma_buf_size,
+-                 blob_size);
++      off_t dma_buf_size = lseek(fd, 0, SEEK_END);
++      if (dma_buf_size <= 0) {
++         struct stat st;
++         if (fstat(fd, &st) == 0)
++            dma_buf_size = st.st_size;
++      }
++      /* Android dma-buf exports (Mali) may not report a size, so only reject
++       * an fd whose size is known to be too small.
++       */
++      if (dma_buf_size > 0 && (uint64_t)dma_buf_size < blob_size) {
++         vkr_log("mem dma_buf_size %lld < blob_size %" PRIu64,
++                 (long long)dma_buf_size, blob_size);
+          close(fd);
+          return false;
+       }
++      if (dma_buf_size <= 0)
++         vkr_log("mem dma_buf size unknown (%lld), assuming %" PRIu64,
++                 (long long)dma_buf_size, blob_size);
+    }
+ 
+    mem->exported = true;
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -10,6 +10,7 @@
+ 
+ struct gbm_bo;
+ struct vkr_shm;
++struct AHardwareBuffer;
+ 
+ struct vkr_device_memory {
+    struct vkr_object base;
+@@ -29,6 +30,9 @@
+ 
+    /* shm imported as host memory when the host cannot export an fd */
+    struct vkr_shm *shm;
++
++   /* AHardwareBuffer backing host-visible memory on Android */
++   struct AHardwareBuffer *ahb;
+ 
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -36,6 +36,524 @@
+ 
+ #if defined(ENABLE_VULKAN_DLOAD)
+ 
++#ifdef __ANDROID__
++#include <android/dlext.h>
++#include <elf.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* Minimal hw_module_t / hw_device_t mirroring bionic's hardware/libhardware.h,
++ * which the NDK does not ship.  vulkan.mali.so is a HAL module whose only
++ * exported entry point is the HMI symbol.
++ */
++struct hw_module_t;
++struct hw_device_t;
++
++struct hw_module_methods_t {
++   int (*open)(const struct hw_module_t *module, const char *id,
++               struct hw_device_t **device);
++};
++
++struct hw_module_t {
++   uint32_t tag;
++   uint16_t module_api_version;
++   uint16_t hal_api_version;
++   const char *id;
++   const char *name;
++   const char *author;
++   struct hw_module_methods_t *methods;
++   void *dso;
++   uint64_t reserved[32 - 7];
++};
++
++struct hw_device_t {
++   uint32_t tag;
++   uint32_t version;
++   struct hw_module_t *module;
++   uint64_t reserved[12];
++   int (*close)(struct hw_device_t *device);
++};
++
++#define HMI_SYM "HMI"
++
++typedef struct android_namespace_t *(*PFN_get_exported_namespace)(const char *);
++
++/* Not declared in the NDK headers; the linker exports it at runtime only.
++ * RTLD_DEFAULT searches just this private namespace, where the symbol is
++ * hidden, so fall back to resolving it through libdl's own handle.
++ */
++static PFN_get_exported_namespace
++lookup_exported_namespace_fn(void)
++{
++   static PFN_get_exported_namespace fn;
++   static bool tried;
++
++   if (!tried) {
++      tried = true;
++      fn = (PFN_get_exported_namespace)dlsym(RTLD_DEFAULT,
++                                             "android_get_exported_namespace");
++      if (!fn) {
++         void *libdl = dlopen("libdl.so", RTLD_NOW | RTLD_LOCAL);
++         if (libdl)
++            fn = (PFN_get_exported_namespace)dlsym(
++               libdl, "android_get_exported_namespace");
++      }
++      if (!fn)
++         vkr_log("android_get_exported_namespace unavailable");
++   }
++
++   return fn;
++}
++
++/* The replacement driver is loaded into a private linker namespace that
++ * exposes nothing outside its own directory, so a plain dlopen of a
++ * /vendor path fails with "is not accessible for the namespace".  Resolve
++ * the vendor HAL through the namespace the platform already exported for
++ * it, and never fall back to libvulkan.so: that name resolves to this very
++ * driver, and loading the platform loader inside this process aborts.
++ */
++static void *
++android_dlopen_vendor_library(const char *path)
++{
++   static const char *const vendor_namespaces[] = {
++      "vndksupport",
++      "sphal",
++      NULL,
++   };
++
++   PFN_get_exported_namespace get_ns = lookup_exported_namespace_fn();
++   if (!get_ns)
++      return NULL;
++
++   for (int i = 0; vendor_namespaces[i]; i++) {
++      struct android_namespace_t *ns = get_ns(vendor_namespaces[i]);
++      if (!ns)
++         continue;
++
++      android_dlextinfo info = {
++         .flags = ANDROID_DLEXT_USE_NAMESPACE,
++         .library_namespace = ns,
++      };
++
++      void *handle = android_dlopen_ext(path, RTLD_NOW | RTLD_LOCAL, &info);
++      if (handle) {
++         vkr_log("loaded host driver %s via namespace %s", path,
++                 vendor_namespaces[i]);
++         return handle;
++      }
++      vkr_log("android_dlopen_ext %s in namespace %s failed: %s", path,
++              vendor_namespaces[i], dlerror());
++   }
++
++   return NULL;
++}
++
++/* Last route around the namespace search paths: hand the linker an already
++ * open descriptor.  The namespace gate applies to resolving a path, not to
++ * mapping a file the process is allowed to read.
++ */
++static void *
++android_dlopen_by_fd(const char *path)
++{
++   int fd = open(path, O_RDONLY | O_CLOEXEC);
++   if (fd < 0) {
++      vkr_log("open %s failed: %s", path, strerror(errno));
++      return NULL;
++   }
++
++   android_dlextinfo info = {
++      .flags = ANDROID_DLEXT_USE_LIBRARY_FD,
++      .library_fd = fd,
++   };
++
++   void *handle = android_dlopen_ext(path, RTLD_NOW | RTLD_LOCAL, &info);
++   int err = errno;
++   close(fd);
++
++   if (handle)
++      vkr_log("loaded host driver %s via fd", path);
++   else
++      vkr_log("android_dlopen_ext fd %s failed: %s", path, strerror(err));
++
++   return handle;
++}
++
++/* Copies of the vendor library and its private dependencies, loaded in
++ * dependency order, so the linker can satisfy DT_NEEDED by SONAME from the
++ * driver's own (namespace-visible) directory.
++ */
++#define COPY_MAX 32
++static void *copied_handles[COPY_MAX];
++static int copied_count;
++
++#define COPY_PATH_MAX 64
++static char copied_paths[COPY_PATH_MAX][PATH_MAX];
++static int copied_path_count;
++
++static void
++copy_record_path(const char *path)
++{
++   if (copied_path_count < COPY_PATH_MAX)
++      snprintf(copied_paths[copied_path_count++], PATH_MAX, "%s", path);
++}
++
++/* The launcher fingerprints the driver directory around its GPU probe and
++ * aborts the launch when the contents change between the probe and the real
++ * run.  Everything staged for the host driver is therefore dropped once the
++ * mappings exist -- an unlinked mapping keeps working, and the directory is
++ * left exactly as the launcher found it.
++ */
++static void
++copy_drop_staged_files(void)
++{
++   for (int i = 0; i < copied_path_count; i++) {
++      if (unlink(copied_paths[i]) != 0)
++         vkr_log("unlink %s failed: %s", copied_paths[i], strerror(errno));
++   }
++   copied_path_count = 0;
++}
++
++static const char *copy_search_dirs[] = {
++   "/vendor/lib64",
++   "/vendor/lib64/egl",
++   "/vendor/lib64/egl/mt6893",
++   "/vendor/lib64/hw",
++   "/vendor/lib64/hw/mt6893",
++   "/system/vendor/lib64",
++   "/system/vendor/lib64/egl",
++   "/system/vendor/lib64/egl/mt6893",
++   "/odm/lib64",
++   NULL,
++};
++
++static const char *
++copy_dir_of_self(void)
++{
++   static char dir[PATH_MAX];
++   static bool done;
++
++   if (!done) {
++      done = true;
++      Dl_info info;
++      if (!dladdr((void *)vkr_library_load, &info) || !info.dli_fname) {
++         dir[0] = '\0';
++         return NULL;
++      }
++      const char *slash = strrchr(info.dli_fname, '/');
++      if (!slash)
++         return NULL;
++      const size_t len = slash - info.dli_fname;
++      if (len >= sizeof(dir))
++         return NULL;
++      memcpy(dir, info.dli_fname, len);
++      dir[len] = '\0';
++   }
++
++   return dir[0] ? dir : NULL;
++}
++
++static bool
++copy_file(const char *src, const char *dst)
++{
++   struct stat src_st;
++   if (stat(src, &src_st) != 0)
++      return false;
++
++   /* Always rewrite: a leftover from an earlier run has to be replaced, not
++    * reused, because it would keep the launcher's directory fingerprint
++    * dirty even after this process exits.
++    */
++   int in = open(src, O_RDONLY | O_CLOEXEC);
++   if (in < 0)
++      return false;
++   int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++   if (out < 0) {
++      close(in);
++      return false;
++   }
++
++   char buf[65536];
++   ssize_t n;
++   bool ok = true;
++   while ((n = read(in, buf, sizeof(buf))) > 0) {
++      for (ssize_t off = 0; off < n;) {
++         const ssize_t w = write(out, buf + off, n - off);
++         if (w <= 0) {
++            ok = false;
++            break;
++         }
++         off += w;
++      }
++      if (!ok)
++         break;
++   }
++   if (n < 0)
++      ok = false;
++
++   close(in);
++   close(out);
++
++   if (!ok)
++      remove(dst);
++
++   return ok;
++}
++
++/* Locates a versioned or plain SONAME in the vendor directories. */
++static bool
++find_vendor_library(const char *name, char *out, size_t out_size)
++{
++   for (int i = 0; copy_search_dirs[i]; i++) {
++      const int n = snprintf(out, out_size, "%s/%s", copy_search_dirs[i], name);
++      if (n > 0 && (size_t)n < out_size && access(out, R_OK) == 0)
++         return true;
++   }
++   return false;
++}
++
++static bool copy_vendor_tree(const char *path, const char *dir, int depth);
++
++/* Loads src's DT_NEEDED entries that are not already resolvable, then hands
++ * the copied file to the linker.  Vendor libraries name each other by bare
++ * SONAME, so each dependency has to be mapped before its dependent.
++ */
++static void *
++copy_and_load_vendor_library(const char *path, int depth)
++{
++   const char *dir = copy_dir_of_self();
++   if (!dir) {
++      vkr_log("copy: cannot determine own directory");
++      return NULL;
++   }
++
++   if (!copy_vendor_tree(path, dir, depth))
++      return NULL;
++
++   char dst[PATH_MAX];
++   const char *base = strrchr(path, '/');
++   base = base ? base + 1 : path;
++   const int len = snprintf(dst, sizeof(dst), "%s/%s", dir, base);
++   if (len < 0 || (size_t)len >= sizeof(dst))
++      return NULL;
++
++   void *handle = dlopen(dst, RTLD_NOW | RTLD_LOCAL);
++   if (handle) {
++      vkr_log("loaded host driver %s (copy)", dst);
++   } else {
++      vkr_log("dlopen copy %s failed: %s", dst, dlerror());
++   }
++
++   /* Drop the staged files either way: on failure they are useless leftovers
++    * that would still trip the launcher's fingerprint check.
++    */
++   copy_drop_staged_files();
++
++   return handle;
++}
++
++/* Reads the ELF dynamic section to enumerate DT_NEEDED without libelf. */
++static bool
++copy_vendor_tree(const char *path, const char *dir, int depth)
++{
++   if (depth > 8) {
++      vkr_log("copy: %s nesting too deep", path);
++      return false;
++   }
++
++   const char *base = strrchr(path, '/');
++   base = base ? base + 1 : path;
++
++   char dst[PATH_MAX];
++   const int dst_len = snprintf(dst, sizeof(dst), "%s/%s", dir, base);
++   if (dst_len < 0 || (size_t)dst_len >= sizeof(dst))
++      return false;
++
++   if (!copy_file(path, dst)) {
++      vkr_log("copy: %s -> %s failed: %s", path, dst, strerror(errno));
++      return false;
++   }
++   copy_record_path(dst);
++
++   int fd = open(path, O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return true;
++
++   struct stat st;
++   if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
++      close(fd);
++      return true;
++   }
++
++   void *map = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++   close(fd);
++   if (map == MAP_FAILED)
++      return true;
++
++   const Elf64_Ehdr *eh = map;
++   const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)map + eh->e_phoff);
++
++   const Elf64_Dyn *dyn = NULL;
++   for (int i = 0; i < eh->e_phnum; i++) {
++      if (ph[i].p_type == PT_DYNAMIC) {
++         dyn = (const Elf64_Dyn *)((const char *)map + ph[i].p_offset);
++         break;
++      }
++   }
++
++   /* DT_STRTAB holds a link-time virtual address for PIE images, so it has to
++    * be translated through PT_LOAD before it can index the file.
++    */
++   const char *strtab = NULL;
++   size_t strsz = 0;
++   if (dyn) {
++      Elf64_Addr strtab_va = 0;
++      for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
++         if (d->d_tag == DT_STRTAB)
++            strtab_va = d->d_un.d_ptr;
++         else if (d->d_tag == DT_STRSZ)
++            strsz = d->d_un.d_val;
++      }
++
++      if (strtab_va) {
++         for (int i = 0; i < eh->e_phnum; i++) {
++            if (ph[i].p_type != PT_LOAD)
++               continue;
++            if (strtab_va >= ph[i].p_vaddr &&
++                strtab_va < ph[i].p_vaddr + ph[i].p_filesz) {
++               const size_t off = ph[i].p_offset + (strtab_va - ph[i].p_vaddr);
++               if (off < (size_t)st.st_size) {
++                  strtab = (const char *)map + off;
++                  if (!strsz || off + strsz > (size_t)st.st_size)
++                     strsz = (size_t)st.st_size - off;
++               }
++               break;
++            }
++         }
++      }
++   }
++
++   if (dyn && strtab) {
++      for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
++         if (d->d_tag != DT_NEEDED)
++            continue;
++         const size_t off = d->d_un.d_val;
++         if (off >= strsz)
++            continue;
++         const char *name = strtab + off;
++
++         /* Already mapped by the platform? Then the linker will find it. */
++         void *existing = dlopen(name, RTLD_NOW | RTLD_NOLOAD);
++         if (existing) {
++            dlclose(existing);
++            continue;
++         }
++
++         char dep_path[PATH_MAX];
++         if (!find_vendor_library(name, dep_path, sizeof(dep_path))) {
++            vkr_log("copy: dependency %s of %s not found", name, base);
++            continue;
++         }
++
++         if (!copy_vendor_tree(dep_path, dir, depth + 1)) {
++            vkr_log("copy: failed to stage dependency %s", dep_path);
++            continue;
++         }
++
++         if (copied_count >= COPY_MAX)
++            continue;
++
++         char dep_dst[PATH_MAX];
++         snprintf(dep_dst, sizeof(dep_dst), "%s/%s", dir, name);
++         void *h = dlopen(dep_dst, RTLD_NOW | RTLD_LOCAL);
++         if (h) {
++            copied_handles[copied_count++] = h;
++            vkr_log("staged dependency %s", name);
++         } else {
++            vkr_log("staging %s failed: %s", name, dlerror());
++         }
++      }
++   }
++
++   munmap(map, st.st_size);
++   return true;
++}
++
++static void *
++android_dlopen_copied(const char *path)
++{
++   return copy_and_load_vendor_library(path, 0);
++}
++#endif
++
++/* vulkan.mali.so is an Android HAL module, not an ICD: its only exported
++ * entry point is hw_module_t HMI, and the Vulkan dispatch table arrives
++ * through hwvulkan_device_t after calling hw_module_methods_t::open.  The
++ * structure below mirrors AOSP's hwvulkan.h exactly -- there is no
++ * api_version field, so GetInstanceProcAddr sits right after hw_device_t.
++ */
++struct hwvulkan_device_t {
++   struct hw_device_t common;
++   PFN_vkEnumerateInstanceExtensionProperties
++      EnumerateInstanceExtensionProperties;
++   PFN_vkCreateInstance CreateInstance;
++   PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
++};
++
++#define HWVULKAN_HARDWARE_MODULE_ID "vulkan"
++
++/* open() takes the device name, not the module id; hwvulkan exposes exactly
++ * one device and rejects every other id with ENOENT.
++ */
++#define HWVULKAN_DEVICE_0 "vk0"
++static PFN_vkGetInstanceProcAddr
++vkr_dlsym_instance_proc_addr(void *handle)
++{
++   PFN_vkGetInstanceProcAddr fn =
++      (PFN_vkGetInstanceProcAddr)dlsym(handle, "vkGetInstanceProcAddr");
++   if (fn)
++      return fn;
++
++   dlerror();
++   fn = (PFN_vkGetInstanceProcAddr)dlsym(handle, "vk_icdGetInstanceProcAddr");
++   if (fn) {
++      vkr_log("using vk_icdGetInstanceProcAddr");
++      return fn;
++   }
++
++   dlerror();
++   struct hw_module_t *module = dlsym(handle, HMI_SYM);
++   if (!module || !module->methods || !module->methods->open) {
++      vkr_log("no HAL module info in %p", handle);
++      return NULL;
++   }
++
++   static const char *const device_ids[] = { HWVULKAN_DEVICE_0, NULL };
++   struct hw_device_t *device = NULL;
++   int err = -1;
++   for (int i = 0; device_ids[i]; i++) {
++      err = module->methods->open(module, device_ids[i], &device);
++      if (err == 0 && device)
++         break;
++      vkr_log("HMI open(id=%s) failed: %d", device_ids[i], err);
++   }
++
++   if (err != 0 || !device) {
++      vkr_log("HMI open failed: %d", err);
++      return NULL;
++   }
++
++   fn = ((struct hwvulkan_device_t *)device)->GetInstanceProcAddr;
++   if (fn)
++      vkr_log("using hwvulkan HAL device");
++   else
++      vkr_log("HAL device has no GetInstanceProcAddr");
++
++   return fn;
++}
++
+ bool
+ vkr_library_load(struct vulkan_library *lib)
+ {
+@@ -49,34 +567,77 @@
+    if (lib->handle == NULL)
+       lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+ #else
+-   lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++   /* Prefer the stock Mali Vulkan HAL directly.  Loading "libvulkan.so"
++    * would resolve to the replacement driver in this process once
++    * adrenotools has swapped the driver path in, which would make the
++    * server render through itself.
++    */
++   static const char *const host_drivers[] = {
++      "/vendor/lib64/hw/mt6893/vulkan.mali.so",
++      "/vendor/lib64/hw/vulkan.mali.so",
++      "/system/vendor/lib64/hw/vulkan.mali.so",
++      "/vendor/lib64/egl/mt6893/libGLES_mali.so",
++      "/vendor/lib64/egl/libGLES_mali.so",
++      "/system/vendor/lib64/egl/libGLES_mali.so",
++      NULL,
++   };
++   for (int i = 0; host_drivers[i]; i++) {
++#ifdef __ANDROID__
++      lib->handle = android_dlopen_vendor_library(host_drivers[i]);
++      if (!lib->handle)
++         lib->handle = android_dlopen_by_fd(host_drivers[i]);
++      if (!lib->handle)
++         lib->handle = android_dlopen_copied(host_drivers[i]);
++#else
++      lib->handle = dlopen(host_drivers[i], RTLD_NOW | RTLD_LOCAL);
++#endif
++      if (lib->handle) {
++         lib->GetInstanceProcAddr = vkr_dlsym_instance_proc_addr(lib->handle);
++         if (lib->GetInstanceProcAddr) {
++            vkr_log("opened host driver %s", host_drivers[i]);
++            break;
++         }
++         vkr_log("%s has no Vulkan entry point", host_drivers[i]);
++         dlclose(lib->handle);
++         lib->handle = NULL;
++      }
++      vkr_log("could not open host driver %s", host_drivers[i]);
++   }
++
++   /* If the game already has the Mali HAL mapped, the handle is reachable
++    * by its SONAME from this namespace.  This is the only route left when
++    * the linker refuses to hand out a vendor namespace to this process.
++    */
++   if (lib->handle == NULL) {
++      static const char *const loaded_names[] = {
++         "vulkan.mali.so",
++         "libGLES_mali.so",
++         NULL,
++      };
++      for (int i = 0; loaded_names[i]; i++) {
++         void *handle = dlopen(loaded_names[i], RTLD_NOW | RTLD_LOCAL);
++         if (!handle)
++            continue;
++
++         lib->GetInstanceProcAddr = vkr_dlsym_instance_proc_addr(handle);
++         if (lib->GetInstanceProcAddr) {
++            lib->handle = handle;
++            vkr_log("reused already-loaded %s", loaded_names[i]);
++            break;
++         }
++
++         dlclose(handle);
++      }
++   }
++
++   /* libvulkan.so is deliberately not a fallback: in this process it names
++    * the replacement driver, so resolving it again would either recurse
++    * into the Venus client or load the platform loader behind its back.
++    */
+ #endif
+    if (lib->handle == NULL) {
+-      vkr_log("failed to open libvulkan: %s", dlerror());
+-      return false;
+-   }
+-
+-   /* Clear any existing error */
+-   dlerror();
+-
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wpedantic"
+-   /* ISO C forbids conversion of object pointer to function pointer type */
+-   lib->GetInstanceProcAddr =
+-      (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
+-#pragma GCC diagnostic pop
+-
+-   char *error = dlerror();
+-   if (error != NULL) {
+-      vkr_log("dlerror: %s", error);
+-      goto fail;
+-   }
+-
+-   if (lib->GetInstanceProcAddr == NULL) {
+-      vkr_log("failed to load vkGetInstanceProcAddr: %s", dlerror());
+-      goto fail;
++      vkr_log("no host Vulkan driver available");
++      return false;
+    }
+ 
+    return true;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -260,11 +260,23 @@
+    if (physical_dev->EXT_external_memory_dma_buf) {
+       info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+       vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
++      /* Only export is needed here, so EXPORTABLE plus handle compatibility is
++       * the right test.  exportFromImportedHandleTypes describes import and is
++       * zero for export-only memory, which is what Mali reports.
++       */
++      /* Mali's hwvulkan HAL advertises VK_EXT_external_memory_dma_buf but
++       * reports the buffer as importable-only, so EXPORTABLE is never set.
++       * Trust handle compatibility and let vkGetMemoryFdKHR be the judge.
++       */
+       physical_dev->is_dma_buf_fd_export_supported =
+-         (props.externalMemoryProperties.externalMemoryFeatures &
+-          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
+-         (props.externalMemoryProperties.exportFromImportedHandleTypes &
+-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++         props.externalMemoryProperties.compatibleHandleTypes &
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      vkr_log("dma_buf export: features=0x%x import=0x%x compat=0x%x -> %s",
++              props.externalMemoryProperties.externalMemoryFeatures,
++              props.externalMemoryProperties.exportFromImportedHandleTypes,
++              props.externalMemoryProperties.compatibleHandleTypes,
++              physical_dev->is_dma_buf_fd_export_supported ? "forced on"
++                                                           : "off");
+    }
+ 
+    if (physical_dev->KHR_external_memory_fd) {
+@@ -273,8 +285,12 @@
+       physical_dev->is_opaque_fd_export_supported =
+          (props.externalMemoryProperties.externalMemoryFeatures &
+           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
+-         (props.externalMemoryProperties.exportFromImportedHandleTypes &
++         (props.externalMemoryProperties.compatibleHandleTypes &
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
++      vkr_log("opaque fd export: features=0x%x import=0x%x compat=0x%x",
++              props.externalMemoryProperties.externalMemoryFeatures,
++              props.externalMemoryProperties.exportFromImportedHandleTypes,
++              props.externalMemoryProperties.compatibleHandleTypes);
+    }
+ 
+    /* fallback to gbm allocation with dma-buf import */
+@@ -335,6 +351,9 @@
+          physical_dev->KHR_external_fence_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
+          physical_dev->EXT_external_memory_host = true;
++      else if (!strcmp(props->extensionName,
++                       "VK_ANDROID_external_memory_android_hardware_buffer"))
++         physical_dev->ANDROID_external_memory_android_hardware_buffer = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
+ 
+@@ -349,6 +368,13 @@
+          exts[advertised_count++] = exts[i];
+       }
+    }
++
++   vkr_log("host ext flags: mem_fd=%d dma_buf=%d host_ptr=%d fence_fd=%d ahb=%d",
++           physical_dev->KHR_external_memory_fd,
++           physical_dev->EXT_external_memory_dma_buf,
++           physical_dev->EXT_external_memory_host,
++           physical_dev->KHR_external_fence_fd,
++           physical_dev->ANDROID_external_memory_android_hardware_buffer);
+ 
+    if (physical_dev->KHR_external_fence_fd) {
+       const VkPhysicalDeviceExternalFenceInfo fence_info = {
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -29,6 +29,7 @@
+    bool KHR_external_semaphore_fd;
+ 
+    bool EXT_external_memory_host;
++   bool ANDROID_external_memory_android_hardware_buffer;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    bool mem_type_spoof;
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -231,16 +231,16 @@
+    assert(res_id);
+    assert(size);
+ 
++   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
++   if (!ctx)
++      return false;
++
+    if (ahb)
+-      return false;
++      return vkr_context_import_resource_ahb(ctx, res_id, ahb, size);
+ 
+    assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_SHM);
+    assert(fd >= 0);
+ 
+-   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+-   if (!ctx)
+-      return false;
+-
+    return vkr_context_import_resource(ctx, res_id, fd_type, fd, size);
+ }
+ 
+diff --git a/src/virgl_context.c b/src/virgl_context.c
+--- a/src/virgl_context.c
++++ b/src/virgl_context.c
+@@ -50,29 +50,32 @@
+ int
+ virgl_context_table_init(void)
+ {
+-   virgl_context_table = util_hash_table_create(hash_func_u32,
++   virgl_context_table = virgl_hash_table_create(hash_func_u32,
+                                                 equal_func,
+                                                 virgl_context_destroy_func);
++   virgl_error("context_table_init: table=%p hash_func=%p equal_func=%p\n",
++               (void *)virgl_context_table, (void *)hash_func_u32,
++               (void *)equal_func);
+    return virgl_context_table ? 0 : ENOMEM;
+ }
+ 
+ void
+ virgl_context_table_cleanup(void)
+ {
+-   util_hash_table_destroy(virgl_context_table);
++   virgl_hash_table_destroy(virgl_context_table);
+    virgl_context_table = NULL;
+ }
+ 
+ void
+ virgl_context_table_reset(void)
+ {
+-   util_hash_table_clear(virgl_context_table);
++   virgl_hash_table_clear(virgl_context_table);
+ }
+ 
+ int
+ virgl_context_add(struct virgl_context *ctx)
+ {
+-   const enum pipe_error err = util_hash_table_set(
++   const enum pipe_error err = virgl_hash_table_set(
+          virgl_context_table, uintptr_to_pointer(ctx->ctx_id), ctx);
+    return err == PIPE_OK ? 0 : ENOMEM;
+ }
+@@ -80,13 +83,17 @@
+ void
+ virgl_context_remove(uint32_t ctx_id)
+ {
+-   util_hash_table_remove(virgl_context_table, uintptr_to_pointer(ctx_id));
++   virgl_hash_table_remove(virgl_context_table, uintptr_to_pointer(ctx_id));
+ }
+ 
+ struct virgl_context *
+ virgl_context_lookup(uint32_t ctx_id)
+ {
+-   return util_hash_table_get(virgl_context_table,
++   if (!virgl_context_table) {
++      virgl_error("context_lookup: table is NULL (ctx_id=%u)\n", ctx_id);
++      return NULL;
++   }
++   return virgl_hash_table_get(virgl_context_table,
+                               uintptr_to_pointer(ctx_id));
+ }
+ 
+@@ -102,7 +109,11 @@
+ void
+ virgl_context_foreach(const struct virgl_context_foreach_args *args)
+ {
+-   util_hash_table_foreach(virgl_context_table,
++   if (!virgl_context_table) {
++      virgl_error("context_foreach: table is NULL\n");
++      return;
++   }
++   virgl_hash_table_foreach(virgl_context_table,
+                            virgl_context_foreach_func,
+                            (void *)args);
+ }
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -60,7 +60,7 @@
+ int
+ virgl_resource_table_init(const struct virgl_resource_pipe_callbacks *callbacks)
+ {
+-   virgl_resource_table = util_hash_table_create(hash_func_u32,
++   virgl_resource_table = virgl_hash_table_create(hash_func_u32,
+                                                  equal_func,
+                                                  virgl_resource_destroy_func);
+    if (!virgl_resource_table)
+@@ -75,7 +75,7 @@
+ void
+ virgl_resource_table_cleanup(void)
+ {
+-   util_hash_table_destroy(virgl_resource_table);
++   virgl_hash_table_destroy(virgl_resource_table);
+    virgl_resource_table = NULL;
+    memset(&pipe_callbacks, 0, sizeof(pipe_callbacks));
+ }
+@@ -83,7 +83,7 @@
+ void
+ virgl_resource_table_reset(void)
+ {
+-   util_hash_table_clear(virgl_resource_table);
++   virgl_hash_table_clear(virgl_resource_table);
+ }
+ 
+ static struct virgl_resource *
+@@ -96,7 +96,7 @@
+    if (!res)
+       return NULL;
+ 
+-   err = util_hash_table_set(virgl_resource_table,
++   err = virgl_hash_table_set(virgl_resource_table,
+                              uintptr_to_pointer(res_id),
+                              res);
+    if (err != PIPE_OK) {
+@@ -238,12 +238,12 @@
+ void
+ virgl_resource_remove(uint32_t res_id)
+ {
+-   util_hash_table_remove(virgl_resource_table, uintptr_to_pointer(res_id));
++   virgl_hash_table_remove(virgl_resource_table, uintptr_to_pointer(res_id));
+ }
+ 
+ struct virgl_resource *virgl_resource_lookup(uint32_t res_id)
+ {
+-   return util_hash_table_get(virgl_resource_table,
++   return virgl_hash_table_get(virgl_resource_table,
+                               uintptr_to_pointer(res_id));
+ }
+ 
+diff --git a/src/virgl_util.c b/src/virgl_util.c
+--- a/src/virgl_util.c
++++ b/src/virgl_util.c
+@@ -29,6 +29,9 @@
+ #include "virgl_util.h"
+ 
+ #include <errno.h>
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
+ #ifdef HAVE_EVENTFD_H
+ #include <sys/eventfd.h>
+ #endif
+@@ -266,7 +269,10 @@
+ #ifndef NDEBUG
+ static enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_WARNING;
+ #else
+-static enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_ERROR;
++/* INFO level carries the venus bring-up diagnostics (driver load, instance
++ * creation); the driver is embedded in the client process, so keep it on.
++ */
++static enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_INFO;
+ #endif
+ static bool virgl_log_level_initialized = false;
+ 
+@@ -339,6 +345,18 @@
+    if (!virgl_default_log_enabled(log_level))
+       return;
+ 
++#ifdef __ANDROID__
++   /* stderr is not readable from every sandboxed process; use logcat so the
++    * embedded server is diagnosable from the host app's logs.
++    */
++   __android_log_write(log_level >= VIRGL_LOG_LEVEL_ERROR
++                          ? ANDROID_LOG_ERROR
++                          : (log_level == VIRGL_LOG_LEVEL_INFO
++                                ? ANDROID_LOG_INFO
++                                : ANDROID_LOG_WARN),
++                       "virglrenderer", message);
++#endif
++
+    FILE *fp = virgl_default_log_file();
+    fprintf(fp, "%s", message);
+    fflush(fp);
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -564,6 +564,11 @@
+    if (!ctx)
+       return;
+ 
++   if (!ctx->retire_fences) {
++      virgl_error("context_poll: ctx_id=%u capset=%u has no retire_fences\n",
++                  ctx_id, ctx->capset_id);
++      return;
++   }
+    ctx->retire_fences(ctx);
+ }
+ 
+@@ -572,6 +577,12 @@
+    struct virgl_context *ctx = virgl_context_lookup(ctx_id);
+    if (!ctx)
+       return -1;
++
++   if (!ctx->get_fencing_fd) {
++      virgl_error("context_get_poll_fd: ctx_id=%u capset=%u has no get_fencing_fd\n",
++                  ctx_id, ctx->capset_id);
++      return -1;
++   }
+ 
+    return ctx->get_fencing_fd(ctx);
+ }
+@@ -911,7 +922,11 @@
+        ctx->capset_id != VIRTGPU_DRM_CAPSET_VIRGL2 &&
+        !(state.flags & VIRGL_RENDERER_ASYNC_FENCE_CB))
+    {
+-      assert(ctx->retire_fences);
++      if (!ctx->retire_fences) {
++         virgl_error("poll: ctx_id=%u capset=%u has no retire_fences\n",
++                     ctx->ctx_id, ctx->capset_id);
++         return true;
++      }
+       ctx->retire_fences(ctx);
+    }
+    return true;
+@@ -927,6 +942,7 @@
+ 
+    struct virgl_context_foreach_args args;
+    args.callback = virgl_context_foreach_retire_fences;
++   args.data = NULL;
+    virgl_context_foreach(&args);
+ }
+ 
+diff --git a/src/vrend/vrend_object.c b/src/vrend/vrend_object.c
+--- a/src/vrend/vrend_object.c
++++ b/src/vrend/vrend_object.c
+@@ -61,7 +61,7 @@
+ struct util_hash_table *vrend_object_init_ctx_table(void)
+ {
+    struct util_hash_table *ctx_hash;
+-   ctx_hash = util_hash_table_create(hash_func_u32, equal_func, free_object);
++   ctx_hash = virgl_hash_table_create(hash_func_u32, equal_func, free_object);
+    return ctx_hash;
+ }
+ 
+@@ -70,7 +70,7 @@
+    if (!ctx_hash)
+       return;
+ 
+-   util_hash_table_destroy(ctx_hash);
++   virgl_hash_table_destroy(ctx_hash);
+ }
+ 
+ static void vrend_ctx_resource_destroy_func(UNUSED void *val)
+@@ -81,14 +81,14 @@
+ struct util_hash_table *
+ vrend_ctx_resource_init_table(void)
+ {
+-   return util_hash_table_create(hash_func_u32,
++   return virgl_hash_table_create(hash_func_u32,
+                                  equal_func,
+                                  vrend_ctx_resource_destroy_func);
+ }
+ 
+ void vrend_ctx_resource_fini_table(struct util_hash_table *res_hash)
+ {
+-   util_hash_table_destroy(res_hash);
++   virgl_hash_table_destroy(res_hash);
+ }
+ 
+ uint32_t
+@@ -103,7 +103,7 @@
+    obj->handle = handle;
+    obj->data = data;
+    obj->type = type;
+-   util_hash_table_set(handle_hash, intptr_to_pointer(obj->handle), obj);
++   virgl_hash_table_set(handle_hash, intptr_to_pointer(obj->handle), obj);
+    return obj->handle;
+ }
+ 
+@@ -111,7 +111,7 @@
+ vrend_object_remove(struct util_hash_table *handle_hash,
+                     uint32_t handle, UNUSED enum virgl_object_type type)
+ {
+-   util_hash_table_remove(handle_hash, intptr_to_pointer(handle));
++   virgl_hash_table_remove(handle_hash, intptr_to_pointer(handle));
+ }
+ 
+ void *vrend_object_lookup(struct util_hash_table *handle_hash,
+@@ -119,7 +119,7 @@
+ {
+    struct vrend_object *obj;
+ 
+-   obj = util_hash_table_get(handle_hash, intptr_to_pointer(handle));
++   obj = virgl_hash_table_get(handle_hash, intptr_to_pointer(handle));
+    if (!obj) {
+       return NULL;
+    }
+@@ -133,17 +133,17 @@
+                                uint32_t res_id,
+                                struct vrend_resource *res)
+ {
+-   util_hash_table_set(res_hash, uintptr_to_pointer(res_id), res);
++   virgl_hash_table_set(res_hash, uintptr_to_pointer(res_id), res);
+ }
+ 
+ void vrend_ctx_resource_remove(struct util_hash_table *res_hash,
+                                uint32_t res_id)
+ {
+-   util_hash_table_remove(res_hash, uintptr_to_pointer(res_id));
++   virgl_hash_table_remove(res_hash, uintptr_to_pointer(res_id));
+ }
+ 
+ struct vrend_resource *vrend_ctx_resource_lookup(struct util_hash_table *res_hash,
+                                                  uint32_t res_id)
+ {
+-   return util_hash_table_get(res_hash, uintptr_to_pointer(res_id));
++   return virgl_hash_table_get(res_hash, uintptr_to_pointer(res_id));
+ }
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -112,6 +112,7 @@
+ int vtest_drm_sync_query(uint32_t length_dw);
+ int vtest_drm_sync_transfer(uint32_t length_dw);
+ int vtest_resource_export_fd(uint32_t length_dw);
++int vtest_resource_import_fd(uint32_t length_dw);
+ 
+ void vtest_set_max_length(uint32_t length);
+ 
+diff --git a/vtest/vtest_protocol.h b/vtest/vtest_protocol.h
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -93,6 +93,7 @@
+ #define VCMD_DRM_SYNC_QUERY 36
+ #define VCMD_DRM_SYNC_TRANSFER 37
+ #define VCMD_RESOURCE_EXPORT_FD 38
++#define VCMD_RESOURCE_IMPORT_FD 39
+ 
+ #define VCMD_RES_CREATE_SIZE 10
+ #define VCMD_RES_CREATE_RES_HANDLE 0 /* must be 0 since protocol version 3 */
+@@ -349,4 +350,11 @@
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
++#define VCMD_RES_IMPORT_FD_SIZE 4
++#define VCMD_RES_IMPORT_FD_SIZE_LO 0
++#define VCMD_RES_IMPORT_FD_SIZE_HI 1
++#define VCMD_RES_IMPORT_FD_AHB_LO 2
++#define VCMD_RES_IMPORT_FD_AHB_HI 3
++/* req fd (dma-buf) and optional in-process AHardwareBuffer pointer; rsp res_id */
++
+ #endif /* VTEST_PROTOCOL */
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -31,12 +31,17 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <sys/stat.h>
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <c11/threads.h>
+ 
+ #include "virgl_hw.h"
+ #include "virglrenderer.h"
++#include "virgl_resource.h"
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++#endif
+ 
+ #include "virgl_context.h"
+ #include "virgl_fence.h"
+@@ -704,7 +709,7 @@
+          return NULL;
+       }
+ 
+-      ctx->resource_table = util_hash_table_create(u32_hash_func,
++      ctx->resource_table = virgl_hash_table_create(u32_hash_func,
+                                                    u32_equal_func,
+                                                    resource_destroy_func);
+       if (!ctx->resource_table) {
+@@ -712,11 +717,11 @@
+          return NULL;
+       }
+ 
+-      ctx->sync_table = util_hash_table_create(u32_hash_func,
++      ctx->sync_table = virgl_hash_table_create(u32_hash_func,
+                                                u32_equal_func,
+                                                sync_destroy_func);
+       if (!ctx->sync_table) {
+-         util_hash_table_destroy(ctx->resource_table);
++         virgl_hash_table_destroy(ctx->resource_table);
+          free(ctx);
+          return NULL;
+       }
+@@ -753,8 +758,8 @@
+ static void vtest_free_context(struct vtest_context *ctx, bool cleanup)
+ {
+    if (cleanup) {
+-      util_hash_table_destroy(ctx->resource_table);
+-      util_hash_table_destroy(ctx->sync_table);
++      virgl_hash_table_destroy(ctx->resource_table);
++      virgl_hash_table_destroy(ctx->sync_table);
+       free(ctx);
+    } else {
+       list_add(&ctx->head, &renderer.free_contexts);
+@@ -860,8 +865,8 @@
+    free(ctx->debug_name);
+    if (ctx->context_initialized)
+       virgl_renderer_context_destroy(ctx->ctx_id);
+-   util_hash_table_clear(ctx->resource_table);
+-   util_hash_table_clear(ctx->sync_table);
++   virgl_hash_table_clear(ctx->resource_table);
++   virgl_hash_table_clear(ctx->sync_table);
+    vtest_free_context(ctx, false);
+ }
+ 
+@@ -1276,7 +1281,7 @@
+          return -EINVAL;
+    } else {
+       // Check that the handle doesn't already exist.
+-      if (util_hash_table_get(ctx->resource_table, intptr_to_pointer(args->handle))) {
++      if (virgl_hash_table_get(ctx->resource_table, intptr_to_pointer(args->handle))) {
+          return -EEXIST;
+       }
+    }
+@@ -1330,7 +1335,7 @@
+       virgl_renderer_resource_attach_iov(res->res_id, &res->iov, 1);
+    }
+ 
+-   util_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
++   virgl_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
+ 
+    return 0;
+ }
+@@ -1416,6 +1421,7 @@
+ 
+    ret = virgl_renderer_resource_create_blob(&args);
+    if (ret) {
++      virgl_error("vtest: resource_create_blob failed ret=%d\n", ret);
+       if (fd >= 0)
+          close(fd);
+       vtest_unref_resource(res);
+@@ -1460,7 +1466,7 @@
+    /* Closing the file descriptor does not unmap the region. */
+    close(fd);
+ 
+-   util_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
++   virgl_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
+ 
+    return 0;
+ }
+@@ -1479,7 +1485,7 @@
+    }
+ 
+    handle = res_unref_buf[VCMD_RES_UNREF_RES_HANDLE];
+-   util_hash_table_remove(ctx->resource_table, intptr_to_pointer(handle));
++   virgl_hash_table_remove(ctx->resource_table, intptr_to_pointer(handle));
+ 
+    return 0;
+ }
+@@ -1592,7 +1598,7 @@
+    struct iovec data_iov;
+    int ret = 0;
+ 
+-   res = util_hash_table_get(ctx->resource_table,
++   res = virgl_hash_table_get(ctx->resource_table,
+                              intptr_to_pointer(args->handle));
+    if (!res) {
+       return report_failed_call("util_hash_table_get", -ESRCH);
+@@ -1647,7 +1653,7 @@
+    struct iovec data_iov;
+    int ret = 0;
+ 
+-   res = util_hash_table_get(ctx->resource_table,
++   res = virgl_hash_table_get(ctx->resource_table,
+                              intptr_to_pointer(args->handle));
+    if (!res) {
+       return report_failed_call("util_hash_table_get", -ESRCH);
+@@ -2014,7 +2020,7 @@
+       return ret;
+    }
+ 
+-   util_hash_table_set(ctx->sync_table, intptr_to_pointer(sync->sync_id), sync);
++   virgl_hash_table_set(ctx->sync_table, intptr_to_pointer(sync->sync_id), sync);
+ 
+    return 0;
+ }
+@@ -2033,7 +2039,7 @@
+    }
+ 
+    sync_id = sync_unref_buf[VCMD_SYNC_UNREF_ID];
+-   util_hash_table_remove(ctx->sync_table, intptr_to_pointer(sync_id));
++   virgl_hash_table_remove(ctx->sync_table, intptr_to_pointer(sync_id));
+ 
+    return 0;
+ }
+@@ -2055,7 +2061,7 @@
+ 
+    sync_id = sync_read_buf[VCMD_SYNC_READ_ID];
+ 
+-   sync = util_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
++   sync = virgl_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
+    if (!sync)
+       return -EEXIST;
+ 
+@@ -2100,7 +2106,7 @@
+ 
+    sync_id = vtest_sync_decode_id_and_value(sync_write_buf, 0, &value);
+ 
+-   sync = util_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
++   sync = virgl_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
+    if (!sync)
+       return -EEXIST;
+ 
+@@ -2174,7 +2180,7 @@
+ 
+       sync_id = vtest_sync_decode_id_and_value(syncs, i, &value);
+ 
+-      sync = util_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
++      sync = virgl_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
+       if (!sync)
+          break;
+ 
+@@ -2377,7 +2383,7 @@
+ 
+       sync_id = vtest_sync_decode_id_and_value(syncs, i, &value);
+ 
+-      sync = util_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
++      sync = virgl_hash_table_get(ctx->sync_table, intptr_to_pointer(sync_id));
+       if (!sync)
+          break;
+ 
+@@ -2454,6 +2460,10 @@
+    return ret;
+ }
+ 
++#ifdef __ANDROID__
++void vtest_ahb_flush(void);
++#endif
++
+ int vtest_submit_cmd2(uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
+@@ -2480,6 +2490,14 @@
+       free(submit_cmd2_buf);
+       return -EINVAL;
+    }
++
++#ifdef __ANDROID__
++   /* AHardwareBuffer_lock is held for the lifetime of each host-visible
++    * resource; unlock/relock before submitting so gralloc performs the
++    * CPU->GPU cache clean (and GPU->CPU invalidate) on the shared AHB.
++    */
++   vtest_ahb_flush();
++#endif
+ 
+    for (i = 0; i < batch_count; i++) {
+       struct vcmd_submit_cmd2_batch batch = {
+@@ -3063,6 +3081,112 @@
+ 
+ #endif /* ENABLE_DRM */
+ 
++int vtest_resource_import_fd(UNUSED uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t vcmd[VCMD_RES_IMPORT_FD_SIZE];
++   uint32_t resp_buf[VTEST_HDR_SIZE + 1];
++   struct vtest_resource *res;
++   int ret, fd;
++
++   ret = ctx->input->read(ctx->input, vcmd, sizeof(vcmd));
++   if (ret != sizeof(vcmd))
++      return -1;
++
++   uint64_t size = vcmd[VCMD_RES_IMPORT_FD_SIZE_LO];
++   size |= (uint64_t)vcmd[VCMD_RES_IMPORT_FD_SIZE_HI] << 32;
++   uint64_t ahb_ptr = vcmd[VCMD_RES_IMPORT_FD_AHB_LO];
++   ahb_ptr |= (uint64_t)vcmd[VCMD_RES_IMPORT_FD_AHB_HI] << 32;
++
++   fd = vtest_receive_fd(ctx->input->data.fd);
++   if (fd < 0)
++      return fd;
++
++   /* vkGetMemoryFdPropertiesKHR passes size 0; derive it from the dma-buf. */
++   if (size == 0) {
++      off_t sz = lseek(fd, 0, SEEK_END);
++      if (sz <= 0) {
++         struct stat st;
++         if (fstat(fd, &st) == 0)
++            sz = st.st_size;
++      }
++      if (sz <= 0)
++         sz = getpagesize();
++      size = (uint64_t)sz;
++   }
++
++   res = vtest_new_resource(0);
++   if (!res) {
++      close(fd);
++      return -ENOMEM;
++   }
++
++#ifdef __ANDROID__
++   if (ahb_ptr) {
++      /* Same-process guest passed the AHardwareBuffer pointer: route the import
++       * through the proxy AHB path so the host can use
++       * VkImportAndroidHardwareBufferInfoANDROID (Mali rejects plain dma-buf
++       * import).
++       */
++      AHardwareBuffer *ahb = (AHardwareBuffer *)(uintptr_t)ahb_ptr;
++      close(fd);
++      fd = -1;
++
++      AHardwareBuffer_acquire(ahb);
++      struct virgl_resource *vres =
++         virgl_resource_create_from_ahb(res->res_id, ahb);
++      if (!vres) {
++         vtest_unref_resource(res);
++         return -ENOMEM;
++      }
++      vres->map_size = size;
++
++      virgl_renderer_ctx_attach_resource(ctx->ctx_id, res->res_id);
++
++      resp_buf[VTEST_CMD_LEN] = 1;
++      resp_buf[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_FD;
++      resp_buf[VTEST_CMD_DATA_START] = res->res_id;
++      ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++      if (ret < 0) {
++         vtest_unref_resource(res);
++         return ret;
++      }
++
++      virgl_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
++      return 0;
++   }
++#endif
++
++   struct virgl_renderer_resource_import_blob_args args = {
++      .res_handle = res->res_id,
++      .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
++      .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF,
++      .fd = fd,
++      .size = size,
++   };
++   ret = virgl_renderer_resource_import_blob(&args);
++   if (ret) {
++      virgl_error("vtest: resource_import_fd failed ret=%d\n", ret);
++      vtest_unref_resource(res);
++      return report_failed_call("virgl_renderer_resource_import_blob", ret);
++   }
++
++   virgl_renderer_ctx_attach_resource(ctx->ctx_id, res->res_id);
++
++   resp_buf[VTEST_CMD_LEN] = 1;
++   resp_buf[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_FD;
++   resp_buf[VTEST_CMD_DATA_START] = res->res_id;
++   ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++   if (ret < 0) {
++      vtest_unref_resource(res);
++      return ret;
++   }
++
++   virgl_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
++
++   return 0;
++}
++
+ int vtest_resource_export_fd(UNUSED uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
+@@ -3102,3 +3226,125 @@
+ {
+    renderer.max_length = length;
+ }
++
++#ifdef __ANDROID__
++#include <pthread.h>
++#include <sys/ioctl.h>
++#include <linux/dma-buf.h>
++#include <android/hardware_buffer.h>
++
++struct vtest_native_handle {
++   int version;
++   int numFds;
++   int numInts;
++   int data[];
++};
++extern const struct vtest_native_handle *
++AHardwareBuffer_getNativeHandle(const AHardwareBuffer *buffer);
++
++/* The vtest client shares this address space, but gralloc's AHB dma-buf fd is
++ * read-only, so the client cannot mmap it writable.  The host locks the AHB
++ * and publishes the CPU pointer here for the client to pick up by res_id.
++ */
++#define VTEST_AHB_SLOT_COUNT 64
++
++struct vtest_ahb_slot {
++   uint32_t res_id;
++   AHardwareBuffer *ahb;
++   void *ptr;
++   int fd;
++};
++
++static struct vtest_ahb_slot vtest_ahb_slots[VTEST_AHB_SLOT_COUNT];
++static pthread_mutex_t vtest_ahb_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++void vtest_ahb_register(uint32_t res_id, void *ahb, void *ptr);
++void *vtest_ahb_lookup(uint32_t res_id);
++void vtest_ahb_unregister(uint32_t res_id);
++
++/* Find the dma-buf fd among the native handle's fds: the handle can carry
++ * several fds and only one of them answers DMA_BUF_IOCTL_SYNC.
++ */
++static int
++vtest_ahb_find_dmabuf_fd(const AHardwareBuffer *ahb)
++{
++   const struct vtest_native_handle *nh = AHardwareBuffer_getNativeHandle(ahb);
++   if (!nh)
++      return -1;
++
++   for (int i = 0; i < nh->numFds && i < 8; i++) {
++      const int fd = nh->data[i];
++      if (fd < 0)
++         continue;
++      struct dma_buf_sync sync = {
++         .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW,
++      };
++      if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0)
++         return fd;
++   }
++   return -1;
++}
++
++void
++vtest_ahb_register(uint32_t res_id, void *ahb, void *ptr)
++{
++   const int fd = vtest_ahb_find_dmabuf_fd(ahb);
++   if (fd < 0)
++      virgl_error("ahb: no dma-buf fd for res %u\n", res_id);
++
++   pthread_mutex_lock(&vtest_ahb_mutex);
++   for (int i = 0; i < VTEST_AHB_SLOT_COUNT; i++) {
++      if (!vtest_ahb_slots[i].res_id) {
++         vtest_ahb_slots[i].res_id = res_id;
++         vtest_ahb_slots[i].ahb = ahb;
++         vtest_ahb_slots[i].ptr = ptr;
++         vtest_ahb_slots[i].fd = fd;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&vtest_ahb_mutex);
++}
++
++void *
++vtest_ahb_lookup(uint32_t res_id)
++{
++   void *ptr = NULL;
++   pthread_mutex_lock(&vtest_ahb_mutex);
++   for (int i = 0; i < VTEST_AHB_SLOT_COUNT; i++) {
++      if (vtest_ahb_slots[i].res_id == res_id) {
++         ptr = vtest_ahb_slots[i].ptr;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&vtest_ahb_mutex);
++   return ptr;
++}
++
++uint64_t vtest_ahb_flush_ns_total;
++uint64_t vtest_ahb_flush_calls;
++
++void
++vtest_ahb_flush(void)
++{
++   /* AHB CPU mappings use CPU_*_RARELY usage, which gralloc maps uncached,
++    * so CPU writes are already visible to the GPU without cache maintenance.
++    */
++   vtest_ahb_flush_calls++;
++}
++
++void
++vtest_ahb_unregister(uint32_t res_id)
++{
++   pthread_mutex_lock(&vtest_ahb_mutex);
++   for (int i = 0; i < VTEST_AHB_SLOT_COUNT; i++) {
++      if (vtest_ahb_slots[i].res_id == res_id) {
++         AHardwareBuffer_unlock(vtest_ahb_slots[i].ahb, NULL);
++         vtest_ahb_slots[i].res_id = 0;
++         vtest_ahb_slots[i].ahb = NULL;
++         vtest_ahb_slots[i].ptr = NULL;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&vtest_ahb_mutex);
++}
++#endif
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -38,11 +38,19 @@
+ #include <fcntl.h>
+ #include <getopt.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #include "util.h"
+ #include "util/list.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#define VTEST_LOG(...) __android_log_print(ANDROID_LOG_INFO, "venus-vtest", __VA_ARGS__)
++#else
++#define VTEST_LOG(...) fprintf(stderr, __VA_ARGS__)
++#endif
+ #include "vtest.h"
+ #include "vtest_protocol.h"
+ #include "virglrenderer.h"
+@@ -100,6 +108,8 @@
+ 
+    int ctx_flags;
+ 
++   bool failed;
++
+    struct list_head new_clients;
+    struct list_head active_clients;
+    struct list_head inactive_clients;
+@@ -120,6 +130,27 @@
+ 
+    .ctx_flags = 0,
+ };
++
++static bool server_embedded;
++
++void
++vtest_server_set_embedded(bool embedded)
++{
++   server_embedded = embedded;
++}
++
++/* Embedded use must never terminate the host process, so failures unwind the
++ * server loop instead of exiting.
++ */
++static void
++vtest_server_bail(const char *msg)
++{
++   perror(msg);
++   if (server_embedded)
++      server.failed = true;
++   else
++      exit(1);
++}
+ 
+ static void vtest_server_getenv(void);
+ static void vtest_server_parse_args(int argc, char **argv);
+@@ -139,6 +170,7 @@
+ #endif
+ 
+    vtest_server_getenv();
++   VTEST_LOG("parsing args");
+    vtest_server_parse_args(argc, argv);
+ 
+    list_inithead(&server.new_clients);
+@@ -147,11 +179,13 @@
+ 
+    if (server.do_fork) {
+       vtest_server_set_signal_child();
+-   } else {
++   } else if (!server_embedded) {
+       vtest_server_set_signal_segv();
+    }
+ 
++   VTEST_LOG("starting server run loop");
+    vtest_server_run();
++   VTEST_LOG("server run loop finished");
+ 
+ #ifdef __AFL_LOOP
+    if (!server.main_server) {
+@@ -200,6 +234,11 @@
+    /* getopt_long stores the option index here. */
+    int option_index = 0;
+ 
++   /* getopt keeps its position in a global; a previous parse in this process
++    * (e.g. the driver's own option handling) can leave it past our argv.
++    */
++   optind = 1;
++
+    do {
+       ret = getopt_long(argc, argv, "", long_options, &option_index);
+ 
+@@ -316,6 +355,10 @@
+    server.use_compat_profile = getenv("VTEST_USE_COMPATIBILITY_PROFILE");
+ }
+ 
++/* Set when the server runs inside another process, where installing signal
++ * handlers and exiting would tear down the host application.
++ */
++
+ static void handler(int sig, siginfo_t *si, void *unused)
+ {
+    (void)sig; (void)si, (void)unused;
+@@ -429,8 +472,7 @@
+    return;
+ 
+ err:
+-   perror("Failed to setup socket.");
+-   exit(1);
++   vtest_server_bail("Failed to setup socket.");
+ }
+ 
+ static void vtest_server_wait_clients(void)
+@@ -464,13 +506,14 @@
+       }
+ 
+       fprintf(stderr, "server has no fd to wait\n");
+-      exit(1);
++      vtest_server_bail("server has no fd to wait");
++      return;
+    }
+ 
+    ret = select(max_fd + 1, &read_fds, NULL, NULL, NULL);
+    if (ret < 0) {
+-      perror("Failed to select on socket!");
+-      exit(1);
++      vtest_server_bail("Failed to select on socket!");
++      return;
+    }
+ 
+    LIST_FOR_EACH_ENTRY(client, &server.active_clients, head) {
+@@ -490,13 +533,13 @@
+    if (server.socket >= 0 && FD_ISSET(server.socket, &read_fds)) {
+       int new_fd = accept(server.socket, NULL, NULL);
+       if (new_fd < 0) {
+-         perror("Failed to accept socket.");
+-         exit(1);
+-      }
+-
++         vtest_server_bail("Failed to accept socket.");
++         return;
++      }
++
++      VTEST_LOG("accepted client fd=%d", new_fd);
+       if (vtest_server_add_client(new_fd, new_fd)) {
+-         perror("Failed to add client.");
+-         exit(1);
++         vtest_server_bail("Failed to add client.");
+       }
+    }
+ }
+@@ -535,8 +578,7 @@
+ 
+       ret = vtest_client_dispatch_commands(client);
+       if (ret) {
+-         fprintf(ret == VTEST_CLIENT_DISCONNECTED ? stdout : stderr, "client: %s\n",
+-                 vtest_client_result_string(ret));
++         VTEST_LOG("client: %s", vtest_client_result_string(ret));
+          list_del(&client->head);
+          list_addtail(&client->head, &server.inactive_clients);
+       }
+@@ -635,7 +677,9 @@
+    if (server.read_file) {
+       vtest_server_open_read_file();
+    } else {
++      VTEST_LOG("opening socket %s", server.socket_name);
+       vtest_server_open_socket();
++      VTEST_LOG("socket ready=%d", server.socket >= 0 && !server.failed);
+    }
+ 
+    while (run) {
+@@ -643,6 +687,10 @@
+       bool is_empty;
+ 
+       vtest_server_wait_clients();
++      if (server.failed) {
++         run = false;
++         break;
++      }
+       vtest_server_dispatch_clients();
+ 
+       if (server.do_fork) {
+@@ -654,9 +702,11 @@
+       /* init renderer after the first active client is added */
+       is_empty = list_is_empty(&server.active_clients);
+       if (was_empty && !is_empty) {
++         VTEST_LOG("initializing renderer, ctx_flags=0x%x", server.ctx_flags);
+          int ret = vtest_init_renderer(server.multi_clients,
+                                        server.ctx_flags,
+                                        server.render_device);
++         VTEST_LOG("renderer init ret=%d", ret);
+          if (ret) {
+             vtest_server_inactivate_clients();
+             run = false;
+@@ -730,7 +780,65 @@
+    HANDLER(DRM_SYNC_TRANSFER,           drm_sync_transfer,         true   ),
+ #endif /* ENABLE_DRM */
+    HANDLER(RESOURCE_EXPORT_FD,          resource_export_fd,        true   ),
++   HANDLER(RESOURCE_IMPORT_FD,          resource_import_fd,        true   ),
+ };
++
++#ifdef __ANDROID__
++extern uint64_t vtest_ahb_flush_ns_total;
++extern uint64_t vtest_ahb_flush_calls;
++#endif
++
++static uint64_t stats_start_ns;
++static uint64_t stats_cmds;
++static uint64_t stats_total_us;
++static uint64_t stats_max_us;
++static uint64_t stats_flush_ns_prev;
++static uint64_t stats_flush_calls_prev;
++
++static void
++vtest_stats_account(uint64_t cmd_us)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   const uint64_t now_ns =
++      (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
++
++   if (!stats_start_ns)
++      stats_start_ns = now_ns;
++
++   stats_cmds++;
++   stats_total_us += cmd_us;
++   if (cmd_us > stats_max_us)
++      stats_max_us = cmd_us;
++
++   const uint64_t elapsed_ns = now_ns - stats_start_ns;
++   if (elapsed_ns < 2000000000ull)
++      return;
++
++   uint64_t flush_ns = 0, flush_calls = 0;
++#ifdef __ANDROID__
++   flush_ns = vtest_ahb_flush_ns_total - stats_flush_ns_prev;
++   flush_calls = vtest_ahb_flush_calls - stats_flush_calls_prev;
++   stats_flush_ns_prev = vtest_ahb_flush_ns_total;
++   stats_flush_calls_prev = vtest_ahb_flush_calls;
++#endif
++
++   VTEST_LOG("stats: %llu cmds in %llu ms (%.0f/s) avg=%llu us max=%llu us; "
++             "ahb flush %llu calls %llu us total",
++             (unsigned long long)stats_cmds,
++             (unsigned long long)(elapsed_ns / 1000000ull),
++             (double)stats_cmds * 1e9 / (double)elapsed_ns,
++             (unsigned long long)(stats_total_us /
++                                  (stats_cmds ? stats_cmds : 1)),
++             (unsigned long long)stats_max_us,
++             (unsigned long long)flush_calls,
++             (unsigned long long)(flush_ns / 1000ull));
++
++   stats_start_ns = now_ns;
++   stats_cmds = 0;
++   stats_total_us = 0;
++   stats_max_us = 0;
++}
+ 
+ static int vtest_client_dispatch_commands(struct vtest_client *client)
+ {
+@@ -754,9 +862,10 @@
+       ret = vtest_create_context(&client->input, client->out_fd,
+                                  header[0], &client->context);
+       if (ret < 0) {
++         VTEST_LOG("create context failed");
+          return VTEST_CLIENT_ERROR_CONTEXT_FAILED;
+       }
+-      printf("%s: client context created.\n", __func__);
++      VTEST_LOG("client context created");
+       vtest_poll_resource_busy_wait();
+ 
+       return 0;
+@@ -783,11 +892,30 @@
+ 
+    vtest_set_current_context(client->context);
+ 
++   static int trace_cmds = -1;
++   if (trace_cmds < 0)
++      trace_cmds = getenv("VTEST_TRACE_CMDS") != NULL;
++   if (trace_cmds)
++      VTEST_LOG("cmd %s len=%u", cmd->name, header[0]);
++
++   struct timespec cmd_start;
++   clock_gettime(CLOCK_MONOTONIC, &cmd_start);
+    void *trace_scope = TRACE_SCOPE_BEGIN(cmd->name);
+    ret = cmd->dispatch(header[0]);
+    TRACE_SCOPE_END(trace_scope);
+ 
++   struct timespec cmd_end;
++   clock_gettime(CLOCK_MONOTONIC, &cmd_end);
++   const long cmd_us = (cmd_end.tv_sec - cmd_start.tv_sec) * 1000000L +
++                       (cmd_end.tv_nsec - cmd_start.tv_nsec) / 1000L;
++   if (cmd_us > 100000 || ret < 0)
++      VTEST_LOG("%s len=%u took %ldus ret=%d", cmd->name, header[0], cmd_us,
++                ret);
++
++   vtest_stats_account((uint64_t)cmd_us);
++
+    if (ret < 0) {
++      VTEST_LOG("cmd %s dispatch ret=%d", cmd->name, ret);
+       return VTEST_CLIENT_ERROR_COMMAND_DISPATCH;
+    }
+ 
+diff --git a/vtest/vtest_server.h b/vtest/vtest_server.h
+--- a/vtest/vtest_server.h
++++ b/vtest/vtest_server.h
+@@ -25,7 +25,11 @@
+ #ifndef VTEST_SERVER_H
+ #define VTEST_SERVER_H
+ 
++#include <stdbool.h>
++
+ int vtest_main(int argc, char **argv);
++
++void vtest_server_set_embedded(bool embedded);
+ 
+ #endif
+ 
