@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xcb-sync
+Description: build-time header stub for xcb-sync
+Version: 1.16.1
+Cflags: -I${includedir}

@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xau
+Description: build-time header stub for xau
+Version: 1.0.12
+Cflags: -I${includedir}

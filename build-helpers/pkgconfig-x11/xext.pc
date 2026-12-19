@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xext
+Description: build-time header stub for xext
+Version: 1.8.10
+Cflags: -I${includedir}

@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xrandr
+Description: build-time header stub for xrandr
+Version: 1.5.2
+Cflags: -I${includedir}

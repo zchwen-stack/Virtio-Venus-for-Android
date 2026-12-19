@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xfixes
+Description: build-time header stub for xfixes
+Version: 6.0.1
+Cflags: -I${includedir}

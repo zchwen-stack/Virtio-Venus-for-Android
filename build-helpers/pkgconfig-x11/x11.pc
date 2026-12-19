@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: x11
+Description: build-time header stub for x11
+Version: 1.8.10
+Cflags: -I${includedir}

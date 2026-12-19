@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xdmcp
+Description: build-time header stub for xdmcp
+Version: 1.1.5
+Cflags: -I${includedir}

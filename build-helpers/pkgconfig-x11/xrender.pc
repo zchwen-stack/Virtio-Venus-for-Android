@@ -1,0 +1,7 @@
+prefix=/usr
+exec_prefix=${prefix}
+includedir=${prefix}/include
+Name: xrender
+Description: build-time header stub for xrender
+Version: 0.9.11
+Cflags: -I${includedir}
