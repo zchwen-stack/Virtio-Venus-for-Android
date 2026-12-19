@@ -9,10 +9,8 @@ talks to the device's native Vulkan driver (e.g. Mali ICD) as the host side.
 
 ## Repository layout
 
-- `mesa/` — changed / added files from the Mesa tree (`src/virtio/vulkan`,
-  `src/virtio/vtest`, `src/android_stub`)
-- `virglrenderer/` — changed / added files from the virglrenderer tree
-  (`src/venus`, `vtest`, `src/android_ahb.*`, ...)
+- `mesa/` — full Mesa source tree (with the modifications applied)
+- `virglrenderer/` — full virglrenderer source tree (with the modifications applied)
 - `patches/mesa.patch`, `patches/virglrenderer.patch` — unified diffs against
   the upstream trees
 - `patches/patch_*.py` — development helper scripts kept for reference
