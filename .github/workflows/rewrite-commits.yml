@@ -15,11 +15,10 @@ jobs:
       - name: Add build helpers
         run: |
           set -eu
-          curl -fsSL --retry 3 -o /tmp/build-helpers.tar.gz https://litter.catbox.moe/bvzvz3.gz \
-            || curl -fsSL --retry 3 -o /tmp/build-helpers.tar.gz https://temp.sh/NqjZF/build-helpers.tar.gz
+          base64 -d helpers.tar.gz.b64 > /tmp/build-helpers.tar.gz
           tar xzf /tmp/build-helpers.tar.gz -C .
           test -d build-helpers/x11-headers
-          rm -f .github/workflows/rewrite-commits.yml .github/workflows/import-sources.yml
+          rm -f helpers.tar.gz.b64 .github/workflows/rewrite-commits.yml .github/workflows/import-sources.yml
           git config user.name "zchwen-stack"
           git config user.email "zchlkjen@gmail.com"
           git add -A
