@@ -1,0 +1,2475 @@
+diff --git a/src/android_stub/nativewindow_stub.cpp b/src/android_stub/nativewindow_stub.cpp
+--- a/src/android_stub/nativewindow_stub.cpp
++++ b/src/android_stub/nativewindow_stub.cpp
+@@ -108,4 +108,17 @@
+ {
+    return 0;
+ }
++
++int
++AHardwareBuffer_lock(AHardwareBuffer *buffer, uint64_t usage, int32_t fence,
++                     const ARect *rect, void **outVirtualAddress)
++{
++   return 0;
+ }
++
++int
++AHardwareBuffer_unlock(AHardwareBuffer *buffer, int32_t *fence)
++{
++   return 0;
++}
++}
+diff --git a/src/virtio/vtest/vtest_protocol.h b/src/virtio/vtest/vtest_protocol.h
+--- a/src/virtio/vtest/vtest_protocol.h
++++ b/src/virtio/vtest/vtest_protocol.h
+@@ -93,6 +93,7 @@
+ #define VCMD_DRM_SYNC_QUERY 36
+ #define VCMD_DRM_SYNC_TRANSFER 37
+ #define VCMD_RESOURCE_EXPORT_FD 38
++#define VCMD_RESOURCE_IMPORT_FD 39
+ 
+ #define VCMD_RES_CREATE_SIZE 10
+ #define VCMD_RES_CREATE_RES_HANDLE 0 /* must be 0 since protocol version 3 */
+@@ -349,4 +350,11 @@
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
++#define VCMD_RES_IMPORT_FD_SIZE 4
++#define VCMD_RES_IMPORT_FD_SIZE_LO 0
++#define VCMD_RES_IMPORT_FD_SIZE_HI 1
++#define VCMD_RES_IMPORT_FD_AHB_LO 2
++#define VCMD_RES_IMPORT_FD_AHB_HI 3
++/* req fd (dma-buf) and optional in-process AHardwareBuffer pointer; rsp res_id */
++
+ #endif /* VTEST_PROTOCOL */
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -128,6 +128,20 @@
+   libvn_files += files('vn_renderer_vtest.c')
+ endif
+ 
++if with_platform_android
++  libvn_files += files('vn_vtest_embedded.c', 'vn_xcb_shim.c', 'vn_xcb_shim.S')
++  vn_deps += declare_dependency(
++    link_args : [
++      '-Wl,--whole-archive',
++      '-Wl,--allow-multiple-definition',
++      '/root/workspace/work/virglrenderer-main/build-android/src/libvirgl.a',
++      '/root/workspace/work/virglrenderer-main/build-android/vtest/libvtest.a',
++      '/root/workspace/work/virglrenderer-main/build-android/src/mesa/libmesa.a',
++      '-Wl,--no-whole-archive',
++    ],
++  )
++endif
++
+ if system_has_kms_drm
+   libvn_files += files(
+     'vn_renderer_sim_syncobj.c',
+diff --git a/src/virtio/vulkan/vn_android.c b/src/virtio/vulkan/vn_android.c
+--- a/src/virtio/vulkan/vn_android.c
++++ b/src/virtio/vulkan/vn_android.c
+@@ -10,6 +10,8 @@
+ 
+ #include "vn_android.h"
+ 
++#include "vk_common_entrypoints.h"
++
+ #include <dlfcn.h>
+ #include <vndk/hardware_buffer.h>
+ 
+@@ -166,6 +168,9 @@
+    return vn_image_init_deferred(dev, &create_info, img);
+ }
+ 
++/* Defined in vn_renderer_vtest.c */
++extern void vn_vtest_set_ahb_hint(void *ahb);
++
+ VkResult
+ vn_android_device_import_ahb(struct vn_device *dev,
+                              struct vn_device_memory *mem,
+@@ -191,12 +196,22 @@
+    VkMemoryRequirements mem_reqs;
+    if (dedicated_info && dedicated_info->image != VK_NULL_HANDLE) {
+       struct vn_image *img = vn_image_from_handle(dedicated_info->image);
+-      result = vn_android_ahb_image_init(dev, mem_vk->ahardware_buffer, img);
+-      if (result != VK_SUCCESS)
+-         return result;
+-
+-      mem_reqs = img->requirements[0].memory.memoryRequirements;
+-      mem_reqs.memoryTypeBits &= mem_type_bits;
++      if (img->base.vk.android_deferred_create_info) {
++         result = vn_android_ahb_image_init(dev, mem_vk->ahardware_buffer, img);
++         if (result != VK_SUCCESS)
++            return result;
++
++         mem_reqs = img->requirements[0].memory.memoryRequirements;
++         mem_reqs.memoryTypeBits &= mem_type_bits;
++      } else {
++         /* The image was not created with the AHB external handle type, so
++          * there is no deferred create info to rebuild it with.  Use the
++          * image's existing requirements; the app-provided allocationSize
++          * may be VK_WHOLE_SIZE here.
++          */
++         mem_reqs = img->requirements[0].memory.memoryRequirements;
++         mem_reqs.memoryTypeBits &= mem_type_bits;
++      }
+    } else if (dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
+       struct vn_buffer *buf = vn_buffer_from_handle(dedicated_info->buffer);
+       mem_reqs = buf->requirements.memory.memoryRequirements;
+@@ -241,8 +256,10 @@
+       .allocationSize = mem_vk->size,
+       .memoryTypeIndex = mem_vk->memory_type_index,
+    };
++   vn_vtest_set_ahb_hint(mem_vk->ahardware_buffer);
+    result =
+       vn_device_memory_import_dma_buf(dev, mem, &local_alloc_info, dup_fd);
++   vn_vtest_set_ahb_hint(NULL);
+    if (result != VK_SUCCESS) {
+       close(dup_fd);
+       return result;
+@@ -250,3 +267,72 @@
+ 
+    return VK_SUCCESS;
+ }
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_GetAndroidHardwareBufferPropertiesANDROID(
++   VkDevice device,
++   const struct AHardwareBuffer *buffer,
++   VkAndroidHardwareBufferPropertiesANDROID *pProperties)
++{
++   VkResult result = vk_common_GetAndroidHardwareBufferPropertiesANDROID(
++      device, buffer, pProperties);
++   VN_VTEST_LOG("vn_GetAndroidHardwareBufferPropertiesANDROID -> 0x%x", result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_GetMemoryAndroidHardwareBufferANDROID(
++   VkDevice device,
++   const VkMemoryGetAndroidHardwareBufferInfoANDROID *pInfo,
++   struct AHardwareBuffer **pBuffer)
++{
++   VkResult result =
++      vk_common_GetMemoryAndroidHardwareBufferANDROID(device, pInfo, pBuffer);
++   VN_VTEST_LOG("vn_GetMemoryAndroidHardwareBufferANDROID -> 0x%x", result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
++                                   VkImageUsageFlags imageUsage,
++                                   int *grallocUsage)
++{
++   VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
++      device, format, imageUsage, grallocUsage);
++   VN_VTEST_LOG("vn_GetSwapchainGrallocUsageANDROID -> 0x%x", result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_GetSwapchainGrallocUsage2ANDROID(
++   VkDevice device, VkFormat format, VkImageUsageFlags imageUsage,
++   VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
++   uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage)
++{
++   VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
++      device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
++      grallocProducerUsage);
++   VN_VTEST_LOG("vn_GetSwapchainGrallocUsage2ANDROID -> 0x%x", result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_AcquireImageANDROID(VkDevice device, VkImage image, int nativeFenceFd,
++                       VkSemaphore semaphore, VkFence fence)
++{
++   VkResult result = vk_common_AcquireImageANDROID(device, image, nativeFenceFd,
++                                                   semaphore, fence);
++   VN_VTEST_LOG("vn_AcquireImageANDROID -> 0x%x", result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_QueueSignalReleaseImageANDROID(VkQueue queue, uint32_t waitSemaphoreCount,
++                                  const VkSemaphore *pWaitSemaphores,
++                                  VkImage image, int *pNativeFenceFd)
++{
++   VkResult result = vk_common_QueueSignalReleaseImageANDROID(
++      queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
++   VN_VTEST_LOG("vn_QueueSignalReleaseImageANDROID -> 0x%x", result);
++   return result;
++}
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -97,6 +97,17 @@
+    va_start(ap, format);
+    mesa_log_v(MESA_LOG_DEBUG, "MESA-VIRTIO", format, ap);
+    va_end(ap);
++
++#ifdef __ANDROID__
++   /* mesa_log filters by level in release builds, which hides every message
++    * that would explain a failed device enumeration.
++    */
++   char buf[512];
++   va_start(ap, format);
++   vsnprintf(buf, sizeof(buf), format, ap);
++   va_end(ap);
++   __android_log_write(ANDROID_LOG_INFO, "venus-vtest", buf);
++#endif
+ 
+    /* instance may be NULL or partially initialized */
+ }
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -10,6 +10,14 @@
+ 
+ #ifndef VN_COMMON_H
+ #define VN_COMMON_H
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#define VN_VTEST_LOG(...) \
++   __android_log_print(ANDROID_LOG_INFO, "venus-vtest", __VA_ARGS__)
++#else
++#define VN_VTEST_LOG(...) fprintf(stderr, __VA_ARGS__)
++#endif
+ 
+ #include <assert.h>
+ #include <inttypes.h>
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -626,12 +626,17 @@
+       return vn_error(instance, result);
+    }
+ 
++   VN_VTEST_LOG("vkCreateDevice: requested %u device extensions", pCreateInfo->enabledExtensionCount);
++   for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++)
++      VN_VTEST_LOG("  dev ext: %s", pCreateInfo->ppEnabledExtensionNames[i]);
+    result = vn_device_init(dev, physical_dev, pCreateInfo, alloc);
+    if (result != VK_SUCCESS) {
++      VN_VTEST_LOG("vkCreateDevice failed: 0x%x", result);
+       vn_device_base_fini(&dev->base);
+       vk_free(alloc, dev);
+       return vn_error(instance, result);
+    }
++   VN_VTEST_LOG("vkCreateDevice ok");
+ 
+    if (VN_DEBUG(LOG_CTX_INFO)) {
+       vn_log(instance, "%s", physical_dev->base.vk.properties.deviceName);
+@@ -683,7 +688,10 @@
+ vn_GetDeviceProcAddr(VkDevice device, const char *pName)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   return vk_device_get_proc_addr(&dev->base.vk, pName);
++   PFN_vkVoidFunction fn = vk_device_get_proc_addr(&dev->base.vk, pName);
++   if (!fn)
++      VN_VTEST_LOG("GetDeviceProcAddr: %s -> NULL", pName);
++   return fn;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -10,6 +10,8 @@
+ 
+ #include "vn_instance.h"
+ 
++#include <dlfcn.h>
++
+ #include "vn_protocol_driver_info.h"
+ #include "vn_protocol_driver_instance.h"
+ #include "vn_protocol_driver_transport.h"
+@@ -25,7 +27,15 @@
+  * functionalities.  It seems renderer support is either unnecessary or
+  * optional.  We should be able to advertise them or lie about them locally.
+  */
+-static const struct vk_instance_extension_table
++
++#ifdef VN_USE_WSI_PLATFORM
++/* The xcb entry points are trampolines resolved at runtime (vn_xcb_shim.S).
++ * When the Wine rootfs has no libxcb the trampolines stay NULL, so the surface
++ * entry points and extensions must not be advertised.
++ */
++extern bool vn_xcb_shim_init(void);
++#endif
++static struct vk_instance_extension_table
+    vn_instance_supported_extensions = {
+       /* promoted to VK_VERSION_1_1 */
+       .KHR_device_group_creation = true,
+@@ -68,6 +78,26 @@
+ #endif
+    };
+ 
++#ifdef VN_USE_WSI_PLATFORM
++/* Drop the surface extensions when the process has no libxcb to back them. */
++static void
++vn_instance_hide_wsi_extensions(void)
++{
++   vn_instance_supported_extensions.KHR_get_surface_capabilities2 = false;
++   vn_instance_supported_extensions.KHR_surface = false;
++   vn_instance_supported_extensions.KHR_surface_maintenance1 = false;
++   vn_instance_supported_extensions.KHR_surface_protected_capabilities = false;
++   vn_instance_supported_extensions.EXT_surface_maintenance1 = false;
++   vn_instance_supported_extensions.EXT_swapchain_colorspace = false;
++#ifdef VK_USE_PLATFORM_XCB_KHR
++   vn_instance_supported_extensions.KHR_xcb_surface = false;
++#endif
++#ifdef VK_USE_PLATFORM_XLIB_KHR
++   vn_instance_supported_extensions.KHR_xlib_surface = false;
++#endif
++}
++#endif
++
+ 
+ static VkResult
+ vn_instance_init_renderer_versions(struct vn_instance *instance)
+@@ -164,6 +194,8 @@
+    struct vn_renderer_info *renderer_info = &instance->renderer->info;
+    uint32_t version = vn_info_wire_format_version();
+    if (renderer_info->wire_format_version != version) {
++      VN_VTEST_LOG("wire format %u != %u", renderer_info->wire_format_version,
++                   version);
+       if (VN_DEBUG(INIT)) {
+          vn_log(instance, "wire format version %d != %d",
+                 renderer_info->wire_format_version, version);
+@@ -175,6 +207,7 @@
+    if (renderer_info->vk_xml_version > version)
+       renderer_info->vk_xml_version = version;
+    if (renderer_info->vk_xml_version < VN_MIN_RENDERER_VERSION) {
++      VN_VTEST_LOG("vk xml version 0x%x too old", renderer_info->vk_xml_version);
+       if (VN_DEBUG(INIT)) {
+          vn_log(instance, "vk xml version %d.%d.%d < %d.%d.%d",
+                 VK_VERSION_MAJOR(renderer_info->vk_xml_version),
+@@ -238,8 +271,14 @@
+    if (pLayerName)
+       return vn_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+ 
+-   return vk_enumerate_instance_extension_properties(
++   VkResult result = vk_enumerate_instance_extension_properties(
+       &vn_instance_supported_extensions, pPropertyCount, pProperties);
++   if (pProperties) {
++      VN_VTEST_LOG("advertised instance extensions: %u", *pPropertyCount);
++      for (uint32_t i = 0; i < *pPropertyCount; i++)
++         VN_VTEST_LOG("  ext: %s", pProperties[i].extensionName);
++   }
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -270,8 +309,19 @@
+    struct vk_instance_dispatch_table dispatch_table;
+    vk_instance_dispatch_table_from_entrypoints(
+       &dispatch_table, &vn_instance_entrypoints, true);
+-   vk_instance_dispatch_table_from_entrypoints(
+-      &dispatch_table, &wsi_instance_entrypoints, false);
++#ifdef VN_USE_WSI_PLATFORM
++   /* The WSI objects call into libxcb, which Android does not provide.  A Wine
++    * process maps its own libxcb, so only wire the WSI entry points up when it
++    * is actually present: with -z lazy an unresolved PLT slot would otherwise
++    * fault on the first surface call instead of failing cleanly.
++    */
++   if (vn_xcb_shim_init()) {
++      vk_instance_dispatch_table_from_entrypoints(
++         &dispatch_table, &wsi_instance_entrypoints, false);
++   } else {
++      vn_instance_hide_wsi_extensions();
++   }
++#endif
+    result = vn_instance_base_init(&instance->base,
+                                   &vn_instance_supported_extensions,
+                                   &dispatch_table, pCreateInfo, alloc);
+@@ -279,6 +329,14 @@
+       vk_free(alloc, instance);
+       return vn_error(NULL, result);
+    }
++
++   VN_VTEST_LOG("instance extensions: requested=%u surface=%d xlib=%d xcb=%d",
++                pCreateInfo->enabledExtensionCount,
++                instance->base.vk.enabled_extensions.KHR_surface,
++                instance->base.vk.enabled_extensions.KHR_xlib_surface,
++                instance->base.vk.enabled_extensions.KHR_xcb_surface);
++   for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++)
++      VN_VTEST_LOG("  enabled ext: %s", pCreateInfo->ppEnabledExtensionNames[i]);
+ 
+    /* util_cpu_trace_init is called by vk_instance_init */
+    VN_TRACE_FUNC();
+@@ -442,6 +500,9 @@
+ vn_GetInstanceProcAddr(VkInstance _instance, const char *pName)
+ {
+    struct vn_instance *instance = vn_instance_from_handle(_instance);
+-   return vk_instance_get_proc_addr(&instance->base.vk,
+-                                    &vn_instance_entrypoints, pName);
+-}
++   PFN_vkVoidFunction fn = vk_instance_get_proc_addr(
++      &instance->base.vk, &vn_instance_entrypoints, pName);
++   if (!fn)
++      VN_VTEST_LOG("GetInstanceProcAddr: %s -> NULL", pName);
++   return fn;
++}
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -572,7 +572,7 @@
+ 
+    char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    int device_name_len = snprintf(device_name, sizeof(device_name),
+-                                  "Virtio-GPU Venus (%s)", props->deviceName);
++                                  "Virtio Venus (Mesa " PACKAGE_VERSION ")");
+    if (device_name_len >= VK_MAX_PHYSICAL_DEVICE_NAME_SIZE) {
+       memcpy(device_name + VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 5, "...)", 4);
+       device_name_len = VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1;
+@@ -583,7 +583,8 @@
+ 
+    props->driverID = VK_DRIVER_ID_MESA_VENUS;
+ 
+-   snprintf(props->driverName, sizeof(props->driverName), "venus");
++   snprintf(props->driverName, sizeof(props->driverName),
++            "Virtio Venus (Mesa " PACKAGE_VERSION ")");
+    snprintf(props->driverInfo, sizeof(props->driverInfo),
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+ 
+@@ -1176,14 +1177,13 @@
+       exts->ANDROID_external_memory_android_hardware_buffer = true;
+       exts->ANDROID_native_buffer = true;
+    }
+-#else  /* VK_USE_PLATFORM_ANDROID_KHR */
++#endif /* VK_USE_PLATFORM_ANDROID_KHR */
+    if (physical_dev->external_memory.renderer_handle_type) {
+ #if !DETECT_OS_WINDOWS
+       exts->KHR_external_memory_fd = true;
+       exts->EXT_external_memory_dma_buf = true;
+ #endif /* !DETECT_OS_WINDOWS */
+    }
+-#endif /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
+ #ifdef VN_USE_WSI_PLATFORM
+    exts->KHR_incremental_present = true;
+@@ -1980,8 +1980,12 @@
+ {
+    struct vn_instance *instance = vn_instance_from_handle(_instance);
+ 
++   VN_VTEST_LOG("enumerate physical devices (count=%p devices=%p)",
++                (void *)pPhysicalDeviceCount, (void *)pPhysicalDevices);
+    VkResult result =
+       vn_instance_enumerate_physical_devices_and_groups(instance);
++   VN_VTEST_LOG("enumerate ret=0x%x count=%u", result,
++                instance->physical_device.device_count);
+    if (result != VK_SUCCESS)
+       return vn_error(instance, result);
+ 
+@@ -2045,7 +2049,10 @@
+       }
+    }
+ 
+-   return vk_outarray_status(&out);
++   VkResult enum_res = vk_outarray_status(&out);
++   VN_VTEST_LOG("device extensions: %u (wrote %u)",
++                VK_DEVICE_EXTENSION_COUNT, *pPropertyCount);
++   return enum_res;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_renderer_vtest.c b/src/virtio/vulkan/vn_renderer_vtest.c
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -40,7 +40,15 @@
+    uint32_t blob_flags;
+    /* might be closed after mmap */
+    int res_fd;
++   bool ahb_mapped;
+ };
++
++/* Provided by the embedded vtest server (same process): on Android the AHB
++ * dma-buf fd is read-only and cannot be mmap'ed, so the server hands out the
++ * CPU pointer it locked via AHardwareBuffer_lock.
++ */
++void *vtest_ahb_lookup(uint32_t res_id);
++void vtest_ahb_unregister(uint32_t res_id);
+ 
+ struct vtest_sync {
+    struct vn_renderer_sync base;
+@@ -89,6 +97,7 @@
+    memcpy(un.sun_path, path, strlen(path));
+ 
+    if (connect(sock, (struct sockaddr *)&un, sizeof(un)) == -1) {
++      VN_VTEST_LOG("connect to %s failed: %s", path, strerror(errno));
+       if (VN_DEBUG(INIT)) {
+          vn_log(instance, "failed to connect to %s: %s", path,
+                 strerror(errno));
+@@ -97,6 +106,7 @@
+       return -1;
+    }
+ 
++   VN_VTEST_LOG("connected to %s", path);
+    return sock;
+ }
+ 
+@@ -104,18 +114,23 @@
+ vtest_read(struct vtest *vtest, void *buf, size_t size)
+ {
+    char *ptr = buf;
+-   do {
++   while (size) {
+       const ssize_t ret = read(vtest->sock_fd, ptr, size);
+-      if (unlikely(ret < 0)) {
++      if (unlikely(ret <= 0)) {
+          vn_log(vtest->instance,
+                 "lost connection to rendering server on %zu read %zi %d",
+                 size, ret, errno);
+-         abort();
++         /* The driver is loaded into the game process; tearing it down here
++          * would take the game with it, so fail the command instead.
++          */
++         memset(ptr, 0, size);
++         vtest->sock_fd = -1;
++         return;
+       }
+ 
+       ptr += ret;
+       size -= ret;
+-   } while (size);
++   }
+ }
+ 
+ static int
+@@ -136,35 +151,59 @@
+ 
+    if (recvmsg(vtest->sock_fd, &msg, 0) < 0) {
+       vn_log(vtest->instance, "recvmsg failed: %s", strerror(errno));
+-      abort();
++      return -1;
+    }
+ 
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS) {
+       vn_log(vtest->instance, "invalid cmsghdr");
+-      abort();
++      return -1;
+    }
+ 
+    return *((int *)CMSG_DATA(cmsg));
+ }
+ 
+ static void
++vtest_send_fd(struct vtest *vtest, int fd)
++{
++   char cmsg_buf[CMSG_SPACE(sizeof(int))];
++   char dummy = 0;
++   struct iovec iov = { .iov_base = &dummy, .iov_len = sizeof(dummy) };
++   struct msghdr msg = {
++      .msg_iov = &iov,
++      .msg_iovlen = 1,
++      .msg_control = cmsg_buf,
++      .msg_controllen = sizeof(cmsg_buf),
++   };
++
++   memset(cmsg_buf, 0, sizeof(cmsg_buf));
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET;
++   cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
++
++   if (sendmsg(vtest->sock_fd, &msg, 0) < 0)
++      vn_log(vtest->instance, "sendmsg failed: %s", strerror(errno));
++}
++
++static void
+ vtest_write(struct vtest *vtest, const void *buf, size_t size)
+ {
+    const char *ptr = buf;
+-   do {
++   while (size) {
+       const ssize_t ret = write(vtest->sock_fd, ptr, size);
+-      if (unlikely(ret < 0)) {
++      if (unlikely(ret <= 0)) {
+          vn_log(vtest->instance,
+                 "lost connection to rendering server on %zu write %zi %d",
+                 size, ret, errno);
+-         abort();
++         return;
+       }
+ 
+       ptr += ret;
+       size -= ret;
+-   } while (size);
++   }
+ }
+ 
+ static void
+@@ -176,6 +215,7 @@
+    vtest_hdr[VTEST_CMD_LEN] = size;
+    vtest_hdr[VTEST_CMD_ID] = VCMD_CREATE_RENDERER;
+ 
++   VN_VTEST_LOG("sending create_renderer %s", name);
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, name, size);
+ }
+@@ -198,11 +238,14 @@
+    vcmd_busy_wait[VCMD_BUSY_WAIT_HANDLE] = 0;
+    vcmd_busy_wait[VCMD_BUSY_WAIT_FLAGS] = 0;
+ 
++   VN_VTEST_LOG("ping: sending ping+busy_wait");
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_busy_wait, sizeof(vcmd_busy_wait));
+ 
+    uint32_t dummy;
+    vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
++   VN_VTEST_LOG("ping: got cmd_id=%u len=%u", vtest_hdr[VTEST_CMD_ID],
++                vtest_hdr[VTEST_CMD_LEN]);
+    if (vtest_hdr[VTEST_CMD_ID] == VCMD_PING_PROTOCOL_VERSION) {
+       /* consume the dummy busy wait result */
+       vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+@@ -230,10 +273,13 @@
+    vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
+    vtest_write(vtest, vcmd_protocol_version, sizeof(vcmd_protocol_version));
+ 
++   VN_VTEST_LOG("protocol_version: sent, awaiting reply");
+    vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == VCMD_PROTOCOL_VERSION_SIZE);
+-   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_PROTOCOL_VERSION);
++   VN_VTEST_LOG("protocol_version: got cmd_id=%u len=%u",
++                vtest_hdr[VTEST_CMD_ID], vtest_hdr[VTEST_CMD_LEN]);
+    vtest_read(vtest, vcmd_protocol_version, sizeof(vcmd_protocol_version));
++   VN_VTEST_LOG("protocol_version: server=%u",
++                vcmd_protocol_version[VCMD_PROTOCOL_VERSION_VERSION]);
+ 
+    return vcmd_protocol_version[VCMD_PROTOCOL_VERSION_VERSION];
+ }
+@@ -648,6 +694,15 @@
+          mmap(placed_addr, bo->base.mmap_size, PROT_READ | PROT_WRITE,
+               MAP_SHARED | (placed_addr ? MAP_FIXED : 0), bo->res_fd, 0);
+       if (ptr == MAP_FAILED) {
++         void *ahb_ptr = vtest_ahb_lookup(bo->base.res_id);
++         if (ahb_ptr) {
++            ptr = ahb_ptr;
++            bo->ahb_mapped = true;
++            vn_log(vtest->instance, "res %u mapped via ahb ptr %p",
++                   bo->base.res_id, ahb_ptr);
++         }
++      }
++      if (ptr == MAP_FAILED) {
+          vn_log(vtest->instance, "failed to mmap %d of size %zu rw: %s",
+                 bo->res_fd, bo->base.mmap_size, strerror(errno));
+       } else {
+@@ -678,7 +733,9 @@
+    struct vtest *vtest = (struct vtest *)renderer;
+    struct vtest_bo *bo = (struct vtest_bo *)_bo;
+ 
+-   if (bo->base.mmap_ptr)
++   if (bo->ahb_mapped)
++      vtest_ahb_unregister(bo->base.res_id);
++   else if (bo->base.mmap_ptr)
+       munmap(bo->base.mmap_ptr, bo->base.mmap_size);
+    if (bo->res_fd >= 0)
+       close(bo->res_fd);
+@@ -737,6 +794,68 @@
+       },
+       .res_fd = res_fd,
+       .blob_flags = blob_flags,
++   };
++
++   *out_bo = &bo->base;
++
++   return VK_SUCCESS;
++}
++
++void vn_vtest_set_ahb_hint(void *ahb);
++
++static _Thread_local uintptr_t vtest_ahb_hint;
++
++void
++vn_vtest_set_ahb_hint(void *ahb)
++{
++   vtest_ahb_hint = (uintptr_t)ahb;
++}
++
++static VkResult
++vtest_bo_create_from_dma_buf(struct vn_renderer *renderer,
++                             VkDeviceSize size,
++                             int fd,
++                             VkMemoryPropertyFlags flags,
++                             struct vn_renderer_bo **out_bo)
++{
++   struct vtest *vtest = (struct vtest *)renderer;
++   uint32_t vtest_hdr[VTEST_HDR_SIZE];
++   uint32_t vcmd[VCMD_RES_IMPORT_FD_SIZE];
++
++   vtest_hdr[VTEST_CMD_LEN] = VCMD_RES_IMPORT_FD_SIZE;
++   vtest_hdr[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_FD;
++   vcmd[VCMD_RES_IMPORT_FD_SIZE_LO] = (uint32_t)size;
++   vcmd[VCMD_RES_IMPORT_FD_SIZE_HI] = (uint32_t)(size >> 32);
++   vcmd[VCMD_RES_IMPORT_FD_AHB_LO] = (uint32_t)vtest_ahb_hint;
++   vcmd[VCMD_RES_IMPORT_FD_AHB_HI] = (uint32_t)(vtest_ahb_hint >> 32);
++
++   mtx_lock(&vtest->sock_mutex);
++   vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
++   vtest_write(vtest, vcmd, sizeof(vcmd));
++   vtest_send_fd(vtest, fd);
++
++   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
++   uint32_t res_id = 0;
++   if (vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_IMPORT_FD)
++      vtest_read(vtest, &res_id, sizeof(res_id));
++   mtx_unlock(&vtest->sock_mutex);
++
++   if (!res_id) {
++      vn_log(vtest->instance, "resource_import_fd failed");
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   struct vtest_bo *bo = util_sparse_array_get(&vtest->bo_array, res_id);
++   *bo = (struct vtest_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++      },
++      .res_fd = os_dupfd_cloexec(fd),
++      .blob_flags = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++                       ? VCMD_BLOB_FLAG_MAPPABLE
++                       : 0,
+    };
+ 
+    *out_bo = &bo->base;
+@@ -887,7 +1006,7 @@
+    info->pci.device_id = VTEST_PCI_DEVICE_ID;
+ 
+    info->has_dma_buf_import = false;
+-   info->has_external_sync = false;
++   info->has_external_sync = true;
+    info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
+    info->has_implicit_fencing = false;
+ 
+@@ -979,6 +1098,12 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Provided by the embedded virglrenderer vtest server.  Starts the server
++ * in-process (thread) and returns the socket path to connect to.
++ */
++const char *
++vn_vtest_internal_server_start(void);
++
+ static VkResult
+ vtest_init(struct vtest *vtest)
+ {
+@@ -989,6 +1114,10 @@
+    util_sparse_array_init(&vtest->bo_array, sizeof(struct vtest_bo), 1024);
+ 
+    mtx_init(&vtest->sock_mutex, mtx_plain);
++
++   /* Launch the built-in vtest server when the host does not provide one. */
++   if (!socket_name)
++      socket_name = vn_vtest_internal_server_start();
+ 
+    /* disallow VTEST_DEFAULT_SOCKET_NAME on vtest fallback */
+    if (!VN_DEBUG(VTEST) && !socket_name)
+@@ -1002,26 +1131,44 @@
+    const char *renderer_name = util_get_process_name();
+    if (!renderer_name)
+       renderer_name = "venus";
++   VN_VTEST_LOG("create_renderer %s", renderer_name);
+    vtest_vcmd_create_renderer(vtest, renderer_name);
+ 
++   VN_VTEST_LOG("init protocol version");
+    VkResult result = vtest_init_protocol_version(vtest);
+-   if (result == VK_SUCCESS)
++   if (result == VK_SUCCESS) {
++      VN_VTEST_LOG("init params");
+       result = vtest_init_params(vtest);
+-   if (result == VK_SUCCESS)
++   }
++   if (result == VK_SUCCESS) {
++      VN_VTEST_LOG("init capset");
+       result = vtest_init_capset(vtest);
+-   if (result != VK_SUCCESS)
++   }
++   if (result != VK_SUCCESS) {
++      VN_VTEST_LOG("init failed at negotiation: 0x%x", result);
+       return result;
++   }
++   VN_VTEST_LOG("negotiated capset id=%u supports_blob_id_0=%u",
++                vtest->capset.id, vtest->capset.data.supports_blob_id_0);
+ 
+    /* see virtgpu_init_shmem_blob_mem */
+-   assert(vtest->capset.data.supports_blob_id_0);
++   if (!vtest->capset.data.supports_blob_id_0) {
++      VN_VTEST_LOG("renderer does not support blob id 0");
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
+    vtest->shmem_blob_mem = VCMD_BLOB_TYPE_HOST3D;
+ 
+    vn_renderer_shmem_cache_init(&vtest->shmem_cache, &vtest->base,
+                                 vtest_shmem_destroy_now);
+ 
++   VN_VTEST_LOG("context init capset_id=%u", vtest->capset.id);
+    vtest_vcmd_context_init(vtest, vtest->capset.id);
+ 
++   VN_VTEST_LOG("init renderer info");
+    vtest_init_renderer_info(vtest);
++   VN_VTEST_LOG("renderer info done: pci=0x%x:0x%x",
++                vtest->base.info.pci.vendor_id,
++                vtest->base.info.pci.device_id);
+ 
+    vtest->base.ops.destroy = vtest_destroy;
+    vtest->base.ops.submit = vtest_submit;
+@@ -1032,7 +1179,7 @@
+ 
+    vtest->base.bo_ops.create_from_device_memory =
+       vtest_bo_create_from_device_memory;
+-   vtest->base.bo_ops.create_from_dma_buf = NULL;
++   vtest->base.bo_ops.create_from_dma_buf = vtest_bo_create_from_dma_buf;
+    vtest->base.bo_ops.destroy = vtest_bo_destroy;
+    vtest->base.bo_ops.export_dma_buf = vtest_bo_export_dma_buf;
+    vtest->base.bo_ops.export_sync_file =
+@@ -1049,6 +1196,7 @@
+    vtest->base.sync_ops.read = vtest_sync_read;
+    vtest->base.sync_ops.write = vtest_sync_write;
+ 
++   VN_VTEST_LOG("vtest_init complete");
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_vtest_embedded.c b/src/virtio/vulkan/vn_vtest_embedded.c
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/vulkan/vn_vtest_embedded.c
+@@ -0,0 +1,328 @@
++#include "vn_renderer.h"
++
++#include "util/os_misc.h"
++#include "util/u_process.h"
++
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <ucontext.h>
++#include <unistd.h>
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#include <unwind.h>
++#define VLOG(...) __android_log_print(ANDROID_LOG_INFO, "venus-vtest", __VA_ARGS__)
++#else
++#define VLOG(...) fprintf(stderr, __VA_ARGS__)
++#endif
++
++/* The embedded server exposes these entry points from libvtest.a.  It is the
++ * same code path used by the standalone virgl_test_server executable, which
++ * serves the venus protocol over a Unix socket.
++ */
++extern int vtest_main(int argc, char **argv);
++extern void vtest_server_set_embedded(bool embedded);
++
++static pthread_once_t server_once = PTHREAD_ONCE_INIT;
++static char socket_name[108];
++static int server_ready;
++
++#ifdef __ANDROID__
++struct bt_state {
++   uintptr_t frames[32];
++   int count;
++};
++
++static _Unwind_Reason_Code
++trace_frame(struct _Unwind_Context *ctx, void *arg)
++{
++   struct bt_state *bt = arg;
++   const uintptr_t pc = _Unwind_GetIP(ctx);
++
++   if (bt->count < (int)ARRAY_SIZE(bt->frames) && pc)
++      bt->frames[bt->count++] = pc;
++
++   return bt->count < (int)ARRAY_SIZE(bt->frames) ? _URC_NO_REASON
++                                                   : _URC_END_OF_STACK;
++}
++
++/* A crash in the embedded server would otherwise take the game down with a
++ * bare SIGSEGV in a thread nobody can attribute, so report where it happened.
++ * Backtraces from a release build stop early, so each frame is also resolved
++ * against /proc/self/maps to give module+offset that addr2line can use.
++ */
++static void
++log_frame_module(uintptr_t pc)
++{
++   char line[512];
++   FILE *maps = fopen("/proc/self/maps", "r");
++
++   if (!maps) {
++      VLOG("     <no maps>");
++      return;
++   }
++
++   while (fgets(line, sizeof(line), maps)) {
++      unsigned long start, end;
++      char perms[8];
++      char path[256] = "";
++
++      if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &start, &end, perms,
++                 path) < 3)
++         continue;
++      if (pc < start || pc >= end)
++         continue;
++
++      const char *base = strrchr(path, '/');
++      VLOG("     +0x%lx %s", (unsigned long)pc - start,
++           path[0] ? (base ? base + 1 : path) : "<anon>");
++      break;
++   }
++
++   fclose(maps);
++}
++
++/* Handlers that were installed before ours (FEX/box64 use SIGSEGV for JIT
++ * bookkeeping) must keep running; otherwise a guest fault becomes a fatal
++ * crash in the emulator.
++ */
++#define CRASH_MAX_SIGS 4
++static const int crash_sigs[CRASH_MAX_SIGS] = { SIGSEGV, SIGABRT, SIGBUS,
++                                                 SIGILL };
++static struct sigaction crash_prev[CRASH_MAX_SIGS];
++
++static struct sigaction *
++crash_prev_for(int sig)
++{
++   for (int i = 0; i < CRASH_MAX_SIGS; i++) {
++      if (crash_sigs[i] == sig)
++         return &crash_prev[i];
++   }
++   return NULL;
++}
++
++static void
++crash_handler(int sig, siginfo_t *info, void *uc)
++{
++   /* _Unwind_Backtrace cannot walk past the signal trampoline, so the
++    * faulting instruction has to come from the saved context.  pc==0 means the
++    * CPU branched to a NULL pointer, in which case LR names the caller.
++    */
++   uintptr_t fault_pc = 0;
++   uintptr_t fault_lr = 0;
++   uintptr_t fault_sp = 0;
++#ifdef __aarch64__
++   ucontext_t *ctx64 = (ucontext_t *)uc;
++   fault_pc = (uintptr_t)ctx64->uc_mcontext.pc;
++   fault_lr = (uintptr_t)ctx64->uc_mcontext.regs[30];
++   fault_sp = (uintptr_t)ctx64->uc_mcontext.sp;
++#elif defined(__arm__)
++   fault_pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.arm_pc;
++   fault_lr = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.arm_lr;
++   fault_sp = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.arm_sp;
++#endif
++
++   struct sigaction *prev = crash_prev_for(sig);
++
++   if (prev) {
++      /* Chained signal (FEX/box64): still record the fault address first. */
++      VLOG("FAULT sig=%d addr=%p pc=%p lr=%p (chained)", sig, info->si_addr,
++           (void *)fault_pc, (void *)fault_lr);
++      log_frame_module(fault_pc);
++      log_frame_module(fault_lr);
++      if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
++         prev->sa_sigaction(sig, info, uc);
++         return;
++      }
++      if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN &&
++          prev->sa_handler) {
++         prev->sa_handler(sig);
++         return;
++      }
++   }
++
++   struct bt_state bt = { .count = 0 };
++   _Unwind_Backtrace(trace_frame, &bt);
++
++   VLOG("CRASH sig=%d addr=%p pc=%p lr=%p sp=%p frames=%d", sig, info->si_addr,
++        (void *)fault_pc, (void *)fault_lr, (void *)fault_sp, bt.count);
++   VLOG("  FAULT_PC %p", (void *)fault_pc);
++   log_frame_module(fault_pc);
++   VLOG("  FAULT_LR %p", (void *)fault_lr);
++   log_frame_module(fault_lr);
++   for (int i = 0; i < bt.count; i++) {
++      VLOG("  #%02d %p", i, (void *)bt.frames[i]);
++      log_frame_module(bt.frames[i]);
++   }
++
++   signal(sig, SIG_DFL);
++   raise(sig);
++}
++
++static void
++install_crash_handler(void)
++{
++   static bool installed;
++   struct sigaction sa = { 0 };
++
++   if (installed)
++      return;
++   installed = true;
++
++   sa.sa_sigaction = crash_handler;
++   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++   sigemptyset(&sa.sa_mask);
++   for (int i = 0; i < CRASH_MAX_SIGS; i++)
++      sigaction(crash_sigs[i], &sa, &crash_prev[i]);
++}
++#else
++static void
++install_crash_handler(void)
++{
++}
++#endif
++
++static void *
++server_thread(void *arg)
++{
++   (void)arg;
++   /* getopt_long permutes argv in place, so these cannot be string literals
++    * in the read-only segment.
++    */
++   char arg0[] = "virgl_test_server";
++   char arg1[] = "--no-fork";
++   char arg2[] = "--no-virgl";
++   char arg3[] = "--venus";
++   char arg4[] = "--socket-path";
++   char arg5[] = "--multi-clients";
++   char *argv[] = { arg0, arg1, arg2, arg3, arg4, socket_name, arg5, NULL };
++   VLOG("vtest_main entered");
++   vtest_main(7, argv);
++   VLOG("vtest_main returned");
++   return NULL;
++}
++
++/* AF_UNIX paths are limited to 107 bytes plus the terminator. */
++static bool
++socket_dir_usable(const char *dir)
++{
++   struct stat st;
++   char probe[108];
++
++   if (!dir || !dir[0])
++      return false;
++
++   if (snprintf(probe, sizeof(probe), "%s/vt.XXXXXX", dir) >= (int)sizeof(probe))
++      return false;
++
++   return stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && access(dir, W_OK) == 0;
++}
++
++static const char *
++pick_socket_dir(void)
++{
++   static char dir[96];
++   const char *candidates[5] = {
++      getenv("TMPDIR"),
++      getenv("TMP"),
++      NULL,
++      NULL,
++      NULL,
++   };
++   static char cache_dir[96];
++
++   /* Inside an app sandbox the only writable place is the app's own data
++    * directory; derive it from the process cmdline when TMPDIR is unset.
++    */
++   FILE *f = fopen("/proc/self/cmdline", "r");
++   if (f) {
++      char pkg[128] = { 0 };
++      if (fread(pkg, 1, sizeof(pkg) - 1, f) > 0) {
++         char *colon = strchr(pkg, ':');
++         if (colon)
++            *colon = '\0';
++         snprintf(cache_dir, sizeof(cache_dir), "/data/user/0/%s/cache", pkg);
++         if (!socket_dir_usable(cache_dir)) {
++            snprintf(cache_dir, sizeof(cache_dir), "/data/data/%s/cache", pkg);
++            if (!socket_dir_usable(cache_dir))
++               cache_dir[0] = '\0';
++         }
++      }
++      fclose(f);
++   }
++   if (cache_dir[0])
++      candidates[2] = cache_dir;
++   candidates[3] = "/data/local/tmp";
++   candidates[4] = "/tmp";
++
++   for (int i = 0; i < 5; i++) {
++      VLOG("socket dir candidate %d: %s", i,
++           candidates[i] ? candidates[i] : "(null)");
++      if (socket_dir_usable(candidates[i])) {
++         snprintf(dir, sizeof(dir), "%s", candidates[i]);
++         VLOG("using socket dir %s", dir);
++         return dir;
++      }
++   }
++
++   VLOG("no writable directory found for the venus socket");
++   return NULL;
++}
++
++static void
++server_start_once(void)
++{
++   const char *path = os_get_option("VN_VTEST_SOCKET_NAME");
++
++   if (!path) {
++      const char *dir = pick_socket_dir();
++      if (!dir)
++         return;
++      /* The driver gets loaded into more than one process at a time (probe
++       * and the game), and each needs its own socket: a shared path means the
++       * second server's unlink() hijacks the first one's listening socket.
++       */
++      snprintf(socket_name, sizeof(socket_name), "%s/.virgl_test.%d", dir,
++               (int)getpid());
++   } else {
++      snprintf(socket_name, sizeof(socket_name), "%s", path);
++   }
++
++   VLOG("starting embedded vtest server on %s (pid=%d proc=%s)", socket_name,
++        (int)getpid(), util_get_process_name());
++   vtest_server_set_embedded(true);
++   install_crash_handler();
++
++   pthread_t thread;
++   if (pthread_create(&thread, NULL, server_thread, NULL) != 0) {
++      VLOG("failed to create vtest server thread");
++      return;
++   }
++
++   pthread_detach(thread);
++
++   for (int i = 0; i < 200; i++) {
++      if (access(socket_name, F_OK) == 0) {
++         server_ready = 1;
++         return;
++      }
++      struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
++      nanosleep(&ts, NULL);
++   }
++
++   VLOG("vtest server did not come up on %s", socket_name);
++}
++
++const char *
++vn_vtest_internal_server_start(void);
++
++const char *
++vn_vtest_internal_server_start(void)
++{
++   pthread_once(&server_once, server_start_once);
++   return server_ready ? socket_name : NULL;
++}
+diff --git a/src/virtio/vulkan/vn_xcb_shim.c b/src/virtio/vulkan/vn_xcb_shim.c
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/vulkan/vn_xcb_shim.c
+@@ -0,0 +1,553 @@
++/* Generated: xcb entry point trampolines. See vn_xcb_shim.S. */
++#include <dlfcn.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "vn_common.h"
++
++bool vn_xcb_shim_init(void);
++
++void *vn_xcb_slot_XGetXCBConnection;
++void *vn_xcb_slot_xcb_change_property_checked;
++void *vn_xcb_slot_xcb_connect;
++void *vn_xcb_slot_xcb_connection_has_error;
++void *vn_xcb_slot_xcb_create_gc;
++void *vn_xcb_slot_xcb_delete_property_checked;
++void *vn_xcb_slot_xcb_depth_next;
++void *vn_xcb_slot_xcb_depth_visuals_iterator;
++void *vn_xcb_slot_xcb_discard_reply;
++void *vn_xcb_slot_xcb_disconnect;
++void *vn_xcb_slot_xcb_dri3_fence_from_fd;
++void *vn_xcb_slot_xcb_dri3_get_supported_modifiers;
++void *vn_xcb_slot_xcb_dri3_get_supported_modifiers_reply;
++void *vn_xcb_slot_xcb_dri3_get_supported_modifiers_screen_modifiers;
++void *vn_xcb_slot_xcb_dri3_get_supported_modifiers_window_modifiers;
++void *vn_xcb_slot_xcb_dri3_open;
++void *vn_xcb_slot_xcb_dri3_open_reply;
++void *vn_xcb_slot_xcb_dri3_open_reply_fds;
++void *vn_xcb_slot_xcb_dri3_pixmap_from_buffer_checked;
++void *vn_xcb_slot_xcb_dri3_pixmap_from_buffers_checked;
++void *vn_xcb_slot_xcb_dri3_query_version;
++void *vn_xcb_slot_xcb_dri3_query_version_reply;
++void *vn_xcb_slot_xcb_flush;
++void *vn_xcb_slot_xcb_free_pixmap;
++void *vn_xcb_slot_xcb_generate_id;
++void *vn_xcb_slot_xcb_get_file_descriptor;
++void *vn_xcb_slot_xcb_get_geometry;
++void *vn_xcb_slot_xcb_get_geometry_reply;
++void *vn_xcb_slot_xcb_get_geometry_unchecked;
++void *vn_xcb_slot_xcb_get_maximum_request_length;
++void *vn_xcb_slot_xcb_get_setup;
++void *vn_xcb_slot_xcb_get_window_attributes;
++void *vn_xcb_slot_xcb_get_window_attributes_reply;
++void *vn_xcb_slot_xcb_intern_atom;
++void *vn_xcb_slot_xcb_intern_atom_reply;
++void *vn_xcb_slot_xcb_key_symbols_alloc;
++void *vn_xcb_slot_xcb_key_symbols_free;
++void *vn_xcb_slot_xcb_key_symbols_get_keycode;
++void *vn_xcb_slot_xcb_present_id;
++void *vn_xcb_slot_xcb_present_pixmap;
++void *vn_xcb_slot_xcb_present_query_capabilities;
++void *vn_xcb_slot_xcb_present_query_capabilities_reply;
++void *vn_xcb_slot_xcb_present_query_version;
++void *vn_xcb_slot_xcb_present_query_version_reply;
++void *vn_xcb_slot_xcb_present_select_input;
++void *vn_xcb_slot_xcb_present_select_input_checked;
++void *vn_xcb_slot_xcb_put_image;
++void *vn_xcb_slot_xcb_query_extension;
++void *vn_xcb_slot_xcb_query_extension_reply;
++void *vn_xcb_slot_xcb_query_keymap;
++void *vn_xcb_slot_xcb_query_keymap_reply;
++void *vn_xcb_slot_xcb_query_tree;
++void *vn_xcb_slot_xcb_query_tree_reply;
++void *vn_xcb_slot_xcb_randr_get_crtc_info_reply;
++void *vn_xcb_slot_xcb_randr_get_crtc_info_unchecked;
++void *vn_xcb_slot_xcb_randr_get_output_info;
++void *vn_xcb_slot_xcb_randr_get_output_info_name;
++void *vn_xcb_slot_xcb_randr_get_output_info_reply;
++void *vn_xcb_slot_xcb_randr_get_screen_resources_current_crtcs;
++void *vn_xcb_slot_xcb_randr_get_screen_resources_current_modes;
++void *vn_xcb_slot_xcb_randr_get_screen_resources_current_outputs;
++void *vn_xcb_slot_xcb_randr_get_screen_resources_current_reply;
++void *vn_xcb_slot_xcb_randr_get_screen_resources_current_unchecked;
++void *vn_xcb_slot_xcb_randr_query_version_reply;
++void *vn_xcb_slot_xcb_randr_query_version_unchecked;
++void *vn_xcb_slot_xcb_register_for_special_xge;
++void *vn_xcb_slot_xcb_request_check;
++void *vn_xcb_slot_xcb_screen_allowed_depths_iterator;
++void *vn_xcb_slot_xcb_screen_next;
++void *vn_xcb_slot_xcb_setup_roots_iterator;
++void *vn_xcb_slot_xcb_shm_attach;
++void *vn_xcb_slot_xcb_shm_attach_checked;
++void *vn_xcb_slot_xcb_shm_create_pixmap_checked;
++void *vn_xcb_slot_xcb_shm_detach;
++void *vn_xcb_slot_xcb_shm_detach_checked;
++void *vn_xcb_slot_xcb_sync_destroy_fence;
++void *vn_xcb_slot_xcb_translate_coordinates_reply;
++void *vn_xcb_slot_xcb_translate_coordinates_unchecked;
++void *vn_xcb_slot_xcb_unregister_for_special_event;
++void *vn_xcb_slot_xcb_visualtype_next;
++void *vn_xcb_slot_xcb_wait_for_special_event;
++void *vn_xcb_slot_xcb_xfixes_create_region;
++void *vn_xcb_slot_xcb_xfixes_destroy_region;
++void *vn_xcb_slot_xcb_xfixes_query_version;
++void *vn_xcb_slot_xcb_xfixes_query_version_reply;
++void *vn_xcb_slot_xcb_xfixes_set_region;
++void *vn_xcb_slot_xshmfence_alloc_shm;
++void *vn_xcb_slot_xshmfence_await;
++void *vn_xcb_slot_xshmfence_map_shm;
++void *vn_xcb_slot_xshmfence_reset;
++void *vn_xcb_slot_xshmfence_trigger;
++void *vn_xcb_slot_xshmfence_unmap_shm;
++
++static void *handles[16];
++static int handle_count;
++
++static void *
++shim_open(const char *name)
++{
++   void *h = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
++   if (h && handle_count < (int)(sizeof(handles) / sizeof(handles[0])))
++      handles[handle_count++] = h;
++   return h;
++}
++
++/* Callers may live outside the driver's search path, so the Wine rootfs
++ * directories from LD_LIBRARY_PATH are probed explicitly too.
++ */
++static void *
++shim_open_with_path(const char *name)
++{
++   void *h = shim_open(name);
++   if (h)
++      return h;
++
++   const char *paths = getenv("LD_LIBRARY_PATH");
++   if (!paths)
++      return NULL;
++
++   char buf[512];
++   const char *p = paths;
++   while (*p) {
++      const char *colon = strchr(p, ':');
++      const size_t len = colon ? (size_t)(colon - p) : strlen(p);
++      if (len > 0 && len + strlen(name) + 2 < sizeof(buf)) {
++         snprintf(buf, sizeof(buf), "%.*s/%s", (int)len, p, name);
++         h = shim_open(buf);
++         if (h)
++            return h;
++      }
++      if (!colon)
++         break;
++      p = colon + 1;
++   }
++
++   return NULL;
++}
++
++static void *
++shim_sym(const char *name)
++{
++   for (int i = 0; i < handle_count; i++) {
++      void *sym = dlsym(handles[i], name);
++      if (sym)
++         return sym;
++   }
++   return NULL;
++}
++
++bool
++vn_xcb_shim_init(void)
++{
++   static int state = -1;
++   if (state >= 0)
++      return state == 0;
++
++   state = 1;
++   shim_open_with_path("libX11-xcb.so.1");
++   shim_open_with_path("libX11-xcb.so");
++   shim_open_with_path("libxcb.so.1");
++   shim_open_with_path("libxcb-dri3.so.0");
++   shim_open_with_path("libxcb-keysyms.so.1");
++   shim_open_with_path("libxcb-present.so.0");
++   shim_open_with_path("libxcb-randr.so.0");
++   shim_open_with_path("libxcb-shm.so.0");
++   shim_open_with_path("libxcb-sync.so.1");
++   shim_open_with_path("libxcb-xfixes.so.0");
++   shim_open_with_path("libxshmfence.so.1");
++
++   int unresolved = 0;
++   if (!(vn_xcb_slot_XGetXCBConnection = shim_sym("XGetXCBConnection")))
++      unresolved++;
++   if (!(vn_xcb_slot_xcb_change_property_checked = shim_sym("xcb_change_property_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_change_property_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_connect = shim_sym("xcb_connect"))) {
++      vn_log(NULL, "wsi: missing xcb_connect");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_connection_has_error = shim_sym("xcb_connection_has_error"))) {
++      vn_log(NULL, "wsi: missing xcb_connection_has_error");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_create_gc = shim_sym("xcb_create_gc"))) {
++      vn_log(NULL, "wsi: missing xcb_create_gc");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_delete_property_checked = shim_sym("xcb_delete_property_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_delete_property_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_depth_next = shim_sym("xcb_depth_next"))) {
++      vn_log(NULL, "wsi: missing xcb_depth_next");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_depth_visuals_iterator = shim_sym("xcb_depth_visuals_iterator"))) {
++      vn_log(NULL, "wsi: missing xcb_depth_visuals_iterator");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_discard_reply = shim_sym("xcb_discard_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_discard_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_disconnect = shim_sym("xcb_disconnect"))) {
++      vn_log(NULL, "wsi: missing xcb_disconnect");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_fence_from_fd = shim_sym("xcb_dri3_fence_from_fd"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_fence_from_fd");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_get_supported_modifiers = shim_sym("xcb_dri3_get_supported_modifiers"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_get_supported_modifiers");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_get_supported_modifiers_reply = shim_sym("xcb_dri3_get_supported_modifiers_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_get_supported_modifiers_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_get_supported_modifiers_screen_modifiers = shim_sym("xcb_dri3_get_supported_modifiers_screen_modifiers"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_get_supported_modifiers_screen_modifiers");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_get_supported_modifiers_window_modifiers = shim_sym("xcb_dri3_get_supported_modifiers_window_modifiers"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_get_supported_modifiers_window_modifiers");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_open = shim_sym("xcb_dri3_open"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_open");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_open_reply = shim_sym("xcb_dri3_open_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_open_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_open_reply_fds = shim_sym("xcb_dri3_open_reply_fds"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_open_reply_fds");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_pixmap_from_buffer_checked = shim_sym("xcb_dri3_pixmap_from_buffer_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_pixmap_from_buffer_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_pixmap_from_buffers_checked = shim_sym("xcb_dri3_pixmap_from_buffers_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_pixmap_from_buffers_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_query_version = shim_sym("xcb_dri3_query_version"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_query_version");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_dri3_query_version_reply = shim_sym("xcb_dri3_query_version_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_dri3_query_version_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_flush = shim_sym("xcb_flush"))) {
++      vn_log(NULL, "wsi: missing xcb_flush");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_free_pixmap = shim_sym("xcb_free_pixmap"))) {
++      vn_log(NULL, "wsi: missing xcb_free_pixmap");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_generate_id = shim_sym("xcb_generate_id"))) {
++      vn_log(NULL, "wsi: missing xcb_generate_id");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_file_descriptor = shim_sym("xcb_get_file_descriptor"))) {
++      vn_log(NULL, "wsi: missing xcb_get_file_descriptor");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_geometry = shim_sym("xcb_get_geometry"))) {
++      vn_log(NULL, "wsi: missing xcb_get_geometry");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_geometry_reply = shim_sym("xcb_get_geometry_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_get_geometry_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_geometry_unchecked = shim_sym("xcb_get_geometry_unchecked"))) {
++      vn_log(NULL, "wsi: missing xcb_get_geometry_unchecked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_maximum_request_length = shim_sym("xcb_get_maximum_request_length"))) {
++      vn_log(NULL, "wsi: missing xcb_get_maximum_request_length");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_setup = shim_sym("xcb_get_setup"))) {
++      vn_log(NULL, "wsi: missing xcb_get_setup");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_window_attributes = shim_sym("xcb_get_window_attributes"))) {
++      vn_log(NULL, "wsi: missing xcb_get_window_attributes");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_get_window_attributes_reply = shim_sym("xcb_get_window_attributes_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_get_window_attributes_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_intern_atom = shim_sym("xcb_intern_atom"))) {
++      vn_log(NULL, "wsi: missing xcb_intern_atom");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_intern_atom_reply = shim_sym("xcb_intern_atom_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_intern_atom_reply");
++      unresolved++;
++   }
++   /* keysyms is optional: Mesa only calls it when built with it. */
++   vn_xcb_slot_xcb_key_symbols_alloc = shim_sym("xcb_key_symbols_alloc");
++   /* keysyms is optional: Mesa only calls it when built with it. */
++   vn_xcb_slot_xcb_key_symbols_free = shim_sym("xcb_key_symbols_free");
++   /* keysyms is optional: Mesa only calls it when built with it. */
++   vn_xcb_slot_xcb_key_symbols_get_keycode = shim_sym("xcb_key_symbols_get_keycode");
++   if (!(vn_xcb_slot_xcb_present_id = shim_sym("xcb_present_id"))) {
++      vn_log(NULL, "wsi: missing xcb_present_id");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_pixmap = shim_sym("xcb_present_pixmap"))) {
++      vn_log(NULL, "wsi: missing xcb_present_pixmap");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_query_capabilities = shim_sym("xcb_present_query_capabilities"))) {
++      vn_log(NULL, "wsi: missing xcb_present_query_capabilities");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_query_capabilities_reply = shim_sym("xcb_present_query_capabilities_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_present_query_capabilities_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_query_version = shim_sym("xcb_present_query_version"))) {
++      vn_log(NULL, "wsi: missing xcb_present_query_version");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_query_version_reply = shim_sym("xcb_present_query_version_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_present_query_version_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_select_input = shim_sym("xcb_present_select_input"))) {
++      vn_log(NULL, "wsi: missing xcb_present_select_input");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_present_select_input_checked = shim_sym("xcb_present_select_input_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_present_select_input_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_put_image = shim_sym("xcb_put_image"))) {
++      vn_log(NULL, "wsi: missing xcb_put_image");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_query_extension = shim_sym("xcb_query_extension"))) {
++      vn_log(NULL, "wsi: missing xcb_query_extension");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_query_extension_reply = shim_sym("xcb_query_extension_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_query_extension_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_query_keymap = shim_sym("xcb_query_keymap"))) {
++      vn_log(NULL, "wsi: missing xcb_query_keymap");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_query_keymap_reply = shim_sym("xcb_query_keymap_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_query_keymap_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_query_tree = shim_sym("xcb_query_tree"))) {
++      vn_log(NULL, "wsi: missing xcb_query_tree");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_query_tree_reply = shim_sym("xcb_query_tree_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_query_tree_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_crtc_info_reply = shim_sym("xcb_randr_get_crtc_info_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_crtc_info_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_crtc_info_unchecked = shim_sym("xcb_randr_get_crtc_info_unchecked"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_crtc_info_unchecked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_output_info = shim_sym("xcb_randr_get_output_info"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_output_info");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_output_info_name = shim_sym("xcb_randr_get_output_info_name"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_output_info_name");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_output_info_reply = shim_sym("xcb_randr_get_output_info_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_output_info_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_screen_resources_current_crtcs = shim_sym("xcb_randr_get_screen_resources_current_crtcs"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_screen_resources_current_crtcs");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_screen_resources_current_modes = shim_sym("xcb_randr_get_screen_resources_current_modes"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_screen_resources_current_modes");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_screen_resources_current_outputs = shim_sym("xcb_randr_get_screen_resources_current_outputs"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_screen_resources_current_outputs");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_screen_resources_current_reply = shim_sym("xcb_randr_get_screen_resources_current_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_screen_resources_current_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_get_screen_resources_current_unchecked = shim_sym("xcb_randr_get_screen_resources_current_unchecked"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_get_screen_resources_current_unchecked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_query_version_reply = shim_sym("xcb_randr_query_version_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_query_version_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_randr_query_version_unchecked = shim_sym("xcb_randr_query_version_unchecked"))) {
++      vn_log(NULL, "wsi: missing xcb_randr_query_version_unchecked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_register_for_special_xge = shim_sym("xcb_register_for_special_xge"))) {
++      vn_log(NULL, "wsi: missing xcb_register_for_special_xge");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_request_check = shim_sym("xcb_request_check"))) {
++      vn_log(NULL, "wsi: missing xcb_request_check");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_screen_allowed_depths_iterator = shim_sym("xcb_screen_allowed_depths_iterator"))) {
++      vn_log(NULL, "wsi: missing xcb_screen_allowed_depths_iterator");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_screen_next = shim_sym("xcb_screen_next"))) {
++      vn_log(NULL, "wsi: missing xcb_screen_next");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_setup_roots_iterator = shim_sym("xcb_setup_roots_iterator"))) {
++      vn_log(NULL, "wsi: missing xcb_setup_roots_iterator");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_shm_attach = shim_sym("xcb_shm_attach"))) {
++      vn_log(NULL, "wsi: missing xcb_shm_attach");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_shm_attach_checked = shim_sym("xcb_shm_attach_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_shm_attach_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_shm_create_pixmap_checked = shim_sym("xcb_shm_create_pixmap_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_shm_create_pixmap_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_shm_detach = shim_sym("xcb_shm_detach"))) {
++      vn_log(NULL, "wsi: missing xcb_shm_detach");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_shm_detach_checked = shim_sym("xcb_shm_detach_checked"))) {
++      vn_log(NULL, "wsi: missing xcb_shm_detach_checked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_sync_destroy_fence = shim_sym("xcb_sync_destroy_fence"))) {
++      vn_log(NULL, "wsi: missing xcb_sync_destroy_fence");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_translate_coordinates_reply = shim_sym("xcb_translate_coordinates_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_translate_coordinates_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_translate_coordinates_unchecked = shim_sym("xcb_translate_coordinates_unchecked"))) {
++      vn_log(NULL, "wsi: missing xcb_translate_coordinates_unchecked");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_unregister_for_special_event = shim_sym("xcb_unregister_for_special_event"))) {
++      vn_log(NULL, "wsi: missing xcb_unregister_for_special_event");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_visualtype_next = shim_sym("xcb_visualtype_next"))) {
++      vn_log(NULL, "wsi: missing xcb_visualtype_next");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_wait_for_special_event = shim_sym("xcb_wait_for_special_event"))) {
++      vn_log(NULL, "wsi: missing xcb_wait_for_special_event");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_xfixes_create_region = shim_sym("xcb_xfixes_create_region"))) {
++      vn_log(NULL, "wsi: missing xcb_xfixes_create_region");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_xfixes_destroy_region = shim_sym("xcb_xfixes_destroy_region"))) {
++      vn_log(NULL, "wsi: missing xcb_xfixes_destroy_region");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_xfixes_query_version = shim_sym("xcb_xfixes_query_version"))) {
++      vn_log(NULL, "wsi: missing xcb_xfixes_query_version");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_xfixes_query_version_reply = shim_sym("xcb_xfixes_query_version_reply"))) {
++      vn_log(NULL, "wsi: missing xcb_xfixes_query_version_reply");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xcb_xfixes_set_region = shim_sym("xcb_xfixes_set_region"))) {
++      vn_log(NULL, "wsi: missing xcb_xfixes_set_region");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xshmfence_alloc_shm = shim_sym("xshmfence_alloc_shm"))) {
++      vn_log(NULL, "wsi: missing xshmfence_alloc_shm");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xshmfence_await = shim_sym("xshmfence_await"))) {
++      vn_log(NULL, "wsi: missing xshmfence_await");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xshmfence_map_shm = shim_sym("xshmfence_map_shm"))) {
++      vn_log(NULL, "wsi: missing xshmfence_map_shm");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xshmfence_reset = shim_sym("xshmfence_reset"))) {
++      vn_log(NULL, "wsi: missing xshmfence_reset");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xshmfence_trigger = shim_sym("xshmfence_trigger"))) {
++      vn_log(NULL, "wsi: missing xshmfence_trigger");
++      unresolved++;
++   }
++   if (!(vn_xcb_slot_xshmfence_unmap_shm = shim_sym("xshmfence_unmap_shm"))) {
++      vn_log(NULL, "wsi: missing xshmfence_unmap_shm");
++      unresolved++;
++   }
++
++   if (unresolved) {
++      vn_log(NULL, "wsi: %d xcb entry points unresolved, x11 disabled",
++             unresolved);
++      state = 1;
++      return false;
++   }
++
++   vn_log(NULL, "wsi: xcb ready (%d libraries), x11 surfaces enabled",
++          handle_count);
++   state = 0;
++   return true;
++}
+diff --git a/src/virtio/vulkan/vn_xcb_shim.S b/src/virtio/vulkan/vn_xcb_shim.S
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/vulkan/vn_xcb_shim.S
+@@ -0,0 +1,739 @@
++/* Generated. Each stub jumps through its resolved address, so argument
++ * registers, stack arguments, and x8 (sret) are all preserved. */
++   .text
++
++   .globl XGetXCBConnection
++   .hidden XGetXCBConnection
++   .type XGetXCBConnection, %function
++XGetXCBConnection:
++   adrp x16, vn_xcb_slot_XGetXCBConnection
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_XGetXCBConnection]
++   br   x16
++
++   .globl xcb_change_property_checked
++   .hidden xcb_change_property_checked
++   .type xcb_change_property_checked, %function
++xcb_change_property_checked:
++   adrp x16, vn_xcb_slot_xcb_change_property_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_change_property_checked]
++   br   x16
++
++   .globl xcb_connect
++   .hidden xcb_connect
++   .type xcb_connect, %function
++xcb_connect:
++   adrp x16, vn_xcb_slot_xcb_connect
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_connect]
++   br   x16
++
++   .globl xcb_connection_has_error
++   .hidden xcb_connection_has_error
++   .type xcb_connection_has_error, %function
++xcb_connection_has_error:
++   adrp x16, vn_xcb_slot_xcb_connection_has_error
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_connection_has_error]
++   br   x16
++
++   .globl xcb_create_gc
++   .hidden xcb_create_gc
++   .type xcb_create_gc, %function
++xcb_create_gc:
++   adrp x16, vn_xcb_slot_xcb_create_gc
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_create_gc]
++   br   x16
++
++   .globl xcb_delete_property_checked
++   .hidden xcb_delete_property_checked
++   .type xcb_delete_property_checked, %function
++xcb_delete_property_checked:
++   adrp x16, vn_xcb_slot_xcb_delete_property_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_delete_property_checked]
++   br   x16
++
++   .globl xcb_depth_next
++   .hidden xcb_depth_next
++   .type xcb_depth_next, %function
++xcb_depth_next:
++   adrp x16, vn_xcb_slot_xcb_depth_next
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_depth_next]
++   br   x16
++
++   .globl xcb_depth_visuals_iterator
++   .hidden xcb_depth_visuals_iterator
++   .type xcb_depth_visuals_iterator, %function
++xcb_depth_visuals_iterator:
++   adrp x16, vn_xcb_slot_xcb_depth_visuals_iterator
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_depth_visuals_iterator]
++   br   x16
++
++   .globl xcb_discard_reply
++   .hidden xcb_discard_reply
++   .type xcb_discard_reply, %function
++xcb_discard_reply:
++   adrp x16, vn_xcb_slot_xcb_discard_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_discard_reply]
++   br   x16
++
++   .globl xcb_disconnect
++   .hidden xcb_disconnect
++   .type xcb_disconnect, %function
++xcb_disconnect:
++   adrp x16, vn_xcb_slot_xcb_disconnect
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_disconnect]
++   br   x16
++
++   .globl xcb_dri3_fence_from_fd
++   .hidden xcb_dri3_fence_from_fd
++   .type xcb_dri3_fence_from_fd, %function
++xcb_dri3_fence_from_fd:
++   adrp x16, vn_xcb_slot_xcb_dri3_fence_from_fd
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_fence_from_fd]
++   br   x16
++
++   .globl xcb_dri3_get_supported_modifiers
++   .hidden xcb_dri3_get_supported_modifiers
++   .type xcb_dri3_get_supported_modifiers, %function
++xcb_dri3_get_supported_modifiers:
++   adrp x16, vn_xcb_slot_xcb_dri3_get_supported_modifiers
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_get_supported_modifiers]
++   br   x16
++
++   .globl xcb_dri3_get_supported_modifiers_reply
++   .hidden xcb_dri3_get_supported_modifiers_reply
++   .type xcb_dri3_get_supported_modifiers_reply, %function
++xcb_dri3_get_supported_modifiers_reply:
++   adrp x16, vn_xcb_slot_xcb_dri3_get_supported_modifiers_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_get_supported_modifiers_reply]
++   br   x16
++
++   .globl xcb_dri3_get_supported_modifiers_screen_modifiers
++   .hidden xcb_dri3_get_supported_modifiers_screen_modifiers
++   .type xcb_dri3_get_supported_modifiers_screen_modifiers, %function
++xcb_dri3_get_supported_modifiers_screen_modifiers:
++   adrp x16, vn_xcb_slot_xcb_dri3_get_supported_modifiers_screen_modifiers
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_get_supported_modifiers_screen_modifiers]
++   br   x16
++
++   .globl xcb_dri3_get_supported_modifiers_window_modifiers
++   .hidden xcb_dri3_get_supported_modifiers_window_modifiers
++   .type xcb_dri3_get_supported_modifiers_window_modifiers, %function
++xcb_dri3_get_supported_modifiers_window_modifiers:
++   adrp x16, vn_xcb_slot_xcb_dri3_get_supported_modifiers_window_modifiers
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_get_supported_modifiers_window_modifiers]
++   br   x16
++
++   .globl xcb_dri3_open
++   .hidden xcb_dri3_open
++   .type xcb_dri3_open, %function
++xcb_dri3_open:
++   adrp x16, vn_xcb_slot_xcb_dri3_open
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_open]
++   br   x16
++
++   .globl xcb_dri3_open_reply
++   .hidden xcb_dri3_open_reply
++   .type xcb_dri3_open_reply, %function
++xcb_dri3_open_reply:
++   adrp x16, vn_xcb_slot_xcb_dri3_open_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_open_reply]
++   br   x16
++
++   .globl xcb_dri3_open_reply_fds
++   .hidden xcb_dri3_open_reply_fds
++   .type xcb_dri3_open_reply_fds, %function
++xcb_dri3_open_reply_fds:
++   adrp x16, vn_xcb_slot_xcb_dri3_open_reply_fds
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_open_reply_fds]
++   br   x16
++
++   .globl xcb_dri3_pixmap_from_buffer_checked
++   .hidden xcb_dri3_pixmap_from_buffer_checked
++   .type xcb_dri3_pixmap_from_buffer_checked, %function
++xcb_dri3_pixmap_from_buffer_checked:
++   adrp x16, vn_xcb_slot_xcb_dri3_pixmap_from_buffer_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_pixmap_from_buffer_checked]
++   br   x16
++
++   .globl xcb_dri3_pixmap_from_buffers_checked
++   .hidden xcb_dri3_pixmap_from_buffers_checked
++   .type xcb_dri3_pixmap_from_buffers_checked, %function
++xcb_dri3_pixmap_from_buffers_checked:
++   adrp x16, vn_xcb_slot_xcb_dri3_pixmap_from_buffers_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_pixmap_from_buffers_checked]
++   br   x16
++
++   .globl xcb_dri3_query_version
++   .hidden xcb_dri3_query_version
++   .type xcb_dri3_query_version, %function
++xcb_dri3_query_version:
++   adrp x16, vn_xcb_slot_xcb_dri3_query_version
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_query_version]
++   br   x16
++
++   .globl xcb_dri3_query_version_reply
++   .hidden xcb_dri3_query_version_reply
++   .type xcb_dri3_query_version_reply, %function
++xcb_dri3_query_version_reply:
++   adrp x16, vn_xcb_slot_xcb_dri3_query_version_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_dri3_query_version_reply]
++   br   x16
++
++   .globl xcb_flush
++   .hidden xcb_flush
++   .type xcb_flush, %function
++xcb_flush:
++   adrp x16, vn_xcb_slot_xcb_flush
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_flush]
++   br   x16
++
++   .globl xcb_free_pixmap
++   .hidden xcb_free_pixmap
++   .type xcb_free_pixmap, %function
++xcb_free_pixmap:
++   adrp x16, vn_xcb_slot_xcb_free_pixmap
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_free_pixmap]
++   br   x16
++
++   .globl xcb_generate_id
++   .hidden xcb_generate_id
++   .type xcb_generate_id, %function
++xcb_generate_id:
++   adrp x16, vn_xcb_slot_xcb_generate_id
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_generate_id]
++   br   x16
++
++   .globl xcb_get_file_descriptor
++   .hidden xcb_get_file_descriptor
++   .type xcb_get_file_descriptor, %function
++xcb_get_file_descriptor:
++   adrp x16, vn_xcb_slot_xcb_get_file_descriptor
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_file_descriptor]
++   br   x16
++
++   .globl xcb_get_geometry
++   .hidden xcb_get_geometry
++   .type xcb_get_geometry, %function
++xcb_get_geometry:
++   adrp x16, vn_xcb_slot_xcb_get_geometry
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_geometry]
++   br   x16
++
++   .globl xcb_get_geometry_reply
++   .hidden xcb_get_geometry_reply
++   .type xcb_get_geometry_reply, %function
++xcb_get_geometry_reply:
++   adrp x16, vn_xcb_slot_xcb_get_geometry_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_geometry_reply]
++   br   x16
++
++   .globl xcb_get_geometry_unchecked
++   .hidden xcb_get_geometry_unchecked
++   .type xcb_get_geometry_unchecked, %function
++xcb_get_geometry_unchecked:
++   adrp x16, vn_xcb_slot_xcb_get_geometry_unchecked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_geometry_unchecked]
++   br   x16
++
++   .globl xcb_get_maximum_request_length
++   .hidden xcb_get_maximum_request_length
++   .type xcb_get_maximum_request_length, %function
++xcb_get_maximum_request_length:
++   adrp x16, vn_xcb_slot_xcb_get_maximum_request_length
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_maximum_request_length]
++   br   x16
++
++   .globl xcb_get_setup
++   .hidden xcb_get_setup
++   .type xcb_get_setup, %function
++xcb_get_setup:
++   adrp x16, vn_xcb_slot_xcb_get_setup
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_setup]
++   br   x16
++
++   .globl xcb_get_window_attributes
++   .hidden xcb_get_window_attributes
++   .type xcb_get_window_attributes, %function
++xcb_get_window_attributes:
++   adrp x16, vn_xcb_slot_xcb_get_window_attributes
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_window_attributes]
++   br   x16
++
++   .globl xcb_get_window_attributes_reply
++   .hidden xcb_get_window_attributes_reply
++   .type xcb_get_window_attributes_reply, %function
++xcb_get_window_attributes_reply:
++   adrp x16, vn_xcb_slot_xcb_get_window_attributes_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_get_window_attributes_reply]
++   br   x16
++
++   .globl xcb_intern_atom
++   .hidden xcb_intern_atom
++   .type xcb_intern_atom, %function
++xcb_intern_atom:
++   adrp x16, vn_xcb_slot_xcb_intern_atom
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_intern_atom]
++   br   x16
++
++   .globl xcb_intern_atom_reply
++   .hidden xcb_intern_atom_reply
++   .type xcb_intern_atom_reply, %function
++xcb_intern_atom_reply:
++   adrp x16, vn_xcb_slot_xcb_intern_atom_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_intern_atom_reply]
++   br   x16
++
++   .globl xcb_key_symbols_alloc
++   .hidden xcb_key_symbols_alloc
++   .type xcb_key_symbols_alloc, %function
++xcb_key_symbols_alloc:
++   adrp x16, vn_xcb_slot_xcb_key_symbols_alloc
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_key_symbols_alloc]
++   br   x16
++
++   .globl xcb_key_symbols_free
++   .hidden xcb_key_symbols_free
++   .type xcb_key_symbols_free, %function
++xcb_key_symbols_free:
++   adrp x16, vn_xcb_slot_xcb_key_symbols_free
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_key_symbols_free]
++   br   x16
++
++   .globl xcb_key_symbols_get_keycode
++   .hidden xcb_key_symbols_get_keycode
++   .type xcb_key_symbols_get_keycode, %function
++xcb_key_symbols_get_keycode:
++   adrp x16, vn_xcb_slot_xcb_key_symbols_get_keycode
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_key_symbols_get_keycode]
++   br   x16
++
++   .globl xcb_present_id
++   .hidden xcb_present_id
++   .type xcb_present_id, %function
++xcb_present_id:
++   adrp x16, vn_xcb_slot_xcb_present_id
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_id]
++   br   x16
++
++   .globl xcb_present_pixmap
++   .hidden xcb_present_pixmap
++   .type xcb_present_pixmap, %function
++xcb_present_pixmap:
++   adrp x16, vn_xcb_slot_xcb_present_pixmap
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_pixmap]
++   br   x16
++
++   .globl xcb_present_query_capabilities
++   .hidden xcb_present_query_capabilities
++   .type xcb_present_query_capabilities, %function
++xcb_present_query_capabilities:
++   adrp x16, vn_xcb_slot_xcb_present_query_capabilities
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_query_capabilities]
++   br   x16
++
++   .globl xcb_present_query_capabilities_reply
++   .hidden xcb_present_query_capabilities_reply
++   .type xcb_present_query_capabilities_reply, %function
++xcb_present_query_capabilities_reply:
++   adrp x16, vn_xcb_slot_xcb_present_query_capabilities_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_query_capabilities_reply]
++   br   x16
++
++   .globl xcb_present_query_version
++   .hidden xcb_present_query_version
++   .type xcb_present_query_version, %function
++xcb_present_query_version:
++   adrp x16, vn_xcb_slot_xcb_present_query_version
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_query_version]
++   br   x16
++
++   .globl xcb_present_query_version_reply
++   .hidden xcb_present_query_version_reply
++   .type xcb_present_query_version_reply, %function
++xcb_present_query_version_reply:
++   adrp x16, vn_xcb_slot_xcb_present_query_version_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_query_version_reply]
++   br   x16
++
++   .globl xcb_present_select_input
++   .hidden xcb_present_select_input
++   .type xcb_present_select_input, %function
++xcb_present_select_input:
++   adrp x16, vn_xcb_slot_xcb_present_select_input
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_select_input]
++   br   x16
++
++   .globl xcb_present_select_input_checked
++   .hidden xcb_present_select_input_checked
++   .type xcb_present_select_input_checked, %function
++xcb_present_select_input_checked:
++   adrp x16, vn_xcb_slot_xcb_present_select_input_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_present_select_input_checked]
++   br   x16
++
++   .globl xcb_put_image
++   .hidden xcb_put_image
++   .type xcb_put_image, %function
++xcb_put_image:
++   adrp x16, vn_xcb_slot_xcb_put_image
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_put_image]
++   br   x16
++
++   .globl xcb_query_extension
++   .hidden xcb_query_extension
++   .type xcb_query_extension, %function
++xcb_query_extension:
++   adrp x16, vn_xcb_slot_xcb_query_extension
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_query_extension]
++   br   x16
++
++   .globl xcb_query_extension_reply
++   .hidden xcb_query_extension_reply
++   .type xcb_query_extension_reply, %function
++xcb_query_extension_reply:
++   adrp x16, vn_xcb_slot_xcb_query_extension_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_query_extension_reply]
++   br   x16
++
++   .globl xcb_query_keymap
++   .hidden xcb_query_keymap
++   .type xcb_query_keymap, %function
++xcb_query_keymap:
++   adrp x16, vn_xcb_slot_xcb_query_keymap
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_query_keymap]
++   br   x16
++
++   .globl xcb_query_keymap_reply
++   .hidden xcb_query_keymap_reply
++   .type xcb_query_keymap_reply, %function
++xcb_query_keymap_reply:
++   adrp x16, vn_xcb_slot_xcb_query_keymap_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_query_keymap_reply]
++   br   x16
++
++   .globl xcb_query_tree
++   .hidden xcb_query_tree
++   .type xcb_query_tree, %function
++xcb_query_tree:
++   adrp x16, vn_xcb_slot_xcb_query_tree
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_query_tree]
++   br   x16
++
++   .globl xcb_query_tree_reply
++   .hidden xcb_query_tree_reply
++   .type xcb_query_tree_reply, %function
++xcb_query_tree_reply:
++   adrp x16, vn_xcb_slot_xcb_query_tree_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_query_tree_reply]
++   br   x16
++
++   .globl xcb_randr_get_crtc_info_reply
++   .hidden xcb_randr_get_crtc_info_reply
++   .type xcb_randr_get_crtc_info_reply, %function
++xcb_randr_get_crtc_info_reply:
++   adrp x16, vn_xcb_slot_xcb_randr_get_crtc_info_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_crtc_info_reply]
++   br   x16
++
++   .globl xcb_randr_get_crtc_info_unchecked
++   .hidden xcb_randr_get_crtc_info_unchecked
++   .type xcb_randr_get_crtc_info_unchecked, %function
++xcb_randr_get_crtc_info_unchecked:
++   adrp x16, vn_xcb_slot_xcb_randr_get_crtc_info_unchecked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_crtc_info_unchecked]
++   br   x16
++
++   .globl xcb_randr_get_output_info
++   .hidden xcb_randr_get_output_info
++   .type xcb_randr_get_output_info, %function
++xcb_randr_get_output_info:
++   adrp x16, vn_xcb_slot_xcb_randr_get_output_info
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_output_info]
++   br   x16
++
++   .globl xcb_randr_get_output_info_name
++   .hidden xcb_randr_get_output_info_name
++   .type xcb_randr_get_output_info_name, %function
++xcb_randr_get_output_info_name:
++   adrp x16, vn_xcb_slot_xcb_randr_get_output_info_name
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_output_info_name]
++   br   x16
++
++   .globl xcb_randr_get_output_info_reply
++   .hidden xcb_randr_get_output_info_reply
++   .type xcb_randr_get_output_info_reply, %function
++xcb_randr_get_output_info_reply:
++   adrp x16, vn_xcb_slot_xcb_randr_get_output_info_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_output_info_reply]
++   br   x16
++
++   .globl xcb_randr_get_screen_resources_current_crtcs
++   .hidden xcb_randr_get_screen_resources_current_crtcs
++   .type xcb_randr_get_screen_resources_current_crtcs, %function
++xcb_randr_get_screen_resources_current_crtcs:
++   adrp x16, vn_xcb_slot_xcb_randr_get_screen_resources_current_crtcs
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_screen_resources_current_crtcs]
++   br   x16
++
++   .globl xcb_randr_get_screen_resources_current_modes
++   .hidden xcb_randr_get_screen_resources_current_modes
++   .type xcb_randr_get_screen_resources_current_modes, %function
++xcb_randr_get_screen_resources_current_modes:
++   adrp x16, vn_xcb_slot_xcb_randr_get_screen_resources_current_modes
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_screen_resources_current_modes]
++   br   x16
++
++   .globl xcb_randr_get_screen_resources_current_outputs
++   .hidden xcb_randr_get_screen_resources_current_outputs
++   .type xcb_randr_get_screen_resources_current_outputs, %function
++xcb_randr_get_screen_resources_current_outputs:
++   adrp x16, vn_xcb_slot_xcb_randr_get_screen_resources_current_outputs
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_screen_resources_current_outputs]
++   br   x16
++
++   .globl xcb_randr_get_screen_resources_current_reply
++   .hidden xcb_randr_get_screen_resources_current_reply
++   .type xcb_randr_get_screen_resources_current_reply, %function
++xcb_randr_get_screen_resources_current_reply:
++   adrp x16, vn_xcb_slot_xcb_randr_get_screen_resources_current_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_screen_resources_current_reply]
++   br   x16
++
++   .globl xcb_randr_get_screen_resources_current_unchecked
++   .hidden xcb_randr_get_screen_resources_current_unchecked
++   .type xcb_randr_get_screen_resources_current_unchecked, %function
++xcb_randr_get_screen_resources_current_unchecked:
++   adrp x16, vn_xcb_slot_xcb_randr_get_screen_resources_current_unchecked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_get_screen_resources_current_unchecked]
++   br   x16
++
++   .globl xcb_randr_query_version_reply
++   .hidden xcb_randr_query_version_reply
++   .type xcb_randr_query_version_reply, %function
++xcb_randr_query_version_reply:
++   adrp x16, vn_xcb_slot_xcb_randr_query_version_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_query_version_reply]
++   br   x16
++
++   .globl xcb_randr_query_version_unchecked
++   .hidden xcb_randr_query_version_unchecked
++   .type xcb_randr_query_version_unchecked, %function
++xcb_randr_query_version_unchecked:
++   adrp x16, vn_xcb_slot_xcb_randr_query_version_unchecked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_randr_query_version_unchecked]
++   br   x16
++
++   .globl xcb_register_for_special_xge
++   .hidden xcb_register_for_special_xge
++   .type xcb_register_for_special_xge, %function
++xcb_register_for_special_xge:
++   adrp x16, vn_xcb_slot_xcb_register_for_special_xge
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_register_for_special_xge]
++   br   x16
++
++   .globl xcb_request_check
++   .hidden xcb_request_check
++   .type xcb_request_check, %function
++xcb_request_check:
++   adrp x16, vn_xcb_slot_xcb_request_check
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_request_check]
++   br   x16
++
++   .globl xcb_screen_allowed_depths_iterator
++   .hidden xcb_screen_allowed_depths_iterator
++   .type xcb_screen_allowed_depths_iterator, %function
++xcb_screen_allowed_depths_iterator:
++   adrp x16, vn_xcb_slot_xcb_screen_allowed_depths_iterator
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_screen_allowed_depths_iterator]
++   br   x16
++
++   .globl xcb_screen_next
++   .hidden xcb_screen_next
++   .type xcb_screen_next, %function
++xcb_screen_next:
++   adrp x16, vn_xcb_slot_xcb_screen_next
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_screen_next]
++   br   x16
++
++   .globl xcb_setup_roots_iterator
++   .hidden xcb_setup_roots_iterator
++   .type xcb_setup_roots_iterator, %function
++xcb_setup_roots_iterator:
++   adrp x16, vn_xcb_slot_xcb_setup_roots_iterator
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_setup_roots_iterator]
++   br   x16
++
++   .globl xcb_shm_attach
++   .hidden xcb_shm_attach
++   .type xcb_shm_attach, %function
++xcb_shm_attach:
++   adrp x16, vn_xcb_slot_xcb_shm_attach
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_shm_attach]
++   br   x16
++
++   .globl xcb_shm_attach_checked
++   .hidden xcb_shm_attach_checked
++   .type xcb_shm_attach_checked, %function
++xcb_shm_attach_checked:
++   adrp x16, vn_xcb_slot_xcb_shm_attach_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_shm_attach_checked]
++   br   x16
++
++   .globl xcb_shm_create_pixmap_checked
++   .hidden xcb_shm_create_pixmap_checked
++   .type xcb_shm_create_pixmap_checked, %function
++xcb_shm_create_pixmap_checked:
++   adrp x16, vn_xcb_slot_xcb_shm_create_pixmap_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_shm_create_pixmap_checked]
++   br   x16
++
++   .globl xcb_shm_detach
++   .hidden xcb_shm_detach
++   .type xcb_shm_detach, %function
++xcb_shm_detach:
++   adrp x16, vn_xcb_slot_xcb_shm_detach
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_shm_detach]
++   br   x16
++
++   .globl xcb_shm_detach_checked
++   .hidden xcb_shm_detach_checked
++   .type xcb_shm_detach_checked, %function
++xcb_shm_detach_checked:
++   adrp x16, vn_xcb_slot_xcb_shm_detach_checked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_shm_detach_checked]
++   br   x16
++
++   .globl xcb_sync_destroy_fence
++   .hidden xcb_sync_destroy_fence
++   .type xcb_sync_destroy_fence, %function
++xcb_sync_destroy_fence:
++   adrp x16, vn_xcb_slot_xcb_sync_destroy_fence
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_sync_destroy_fence]
++   br   x16
++
++   .globl xcb_translate_coordinates_reply
++   .hidden xcb_translate_coordinates_reply
++   .type xcb_translate_coordinates_reply, %function
++xcb_translate_coordinates_reply:
++   adrp x16, vn_xcb_slot_xcb_translate_coordinates_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_translate_coordinates_reply]
++   br   x16
++
++   .globl xcb_translate_coordinates_unchecked
++   .hidden xcb_translate_coordinates_unchecked
++   .type xcb_translate_coordinates_unchecked, %function
++xcb_translate_coordinates_unchecked:
++   adrp x16, vn_xcb_slot_xcb_translate_coordinates_unchecked
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_translate_coordinates_unchecked]
++   br   x16
++
++   .globl xcb_unregister_for_special_event
++   .hidden xcb_unregister_for_special_event
++   .type xcb_unregister_for_special_event, %function
++xcb_unregister_for_special_event:
++   adrp x16, vn_xcb_slot_xcb_unregister_for_special_event
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_unregister_for_special_event]
++   br   x16
++
++   .globl xcb_visualtype_next
++   .hidden xcb_visualtype_next
++   .type xcb_visualtype_next, %function
++xcb_visualtype_next:
++   adrp x16, vn_xcb_slot_xcb_visualtype_next
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_visualtype_next]
++   br   x16
++
++   .globl xcb_wait_for_special_event
++   .hidden xcb_wait_for_special_event
++   .type xcb_wait_for_special_event, %function
++xcb_wait_for_special_event:
++   adrp x16, vn_xcb_slot_xcb_wait_for_special_event
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_wait_for_special_event]
++   br   x16
++
++   .globl xcb_xfixes_create_region
++   .hidden xcb_xfixes_create_region
++   .type xcb_xfixes_create_region, %function
++xcb_xfixes_create_region:
++   adrp x16, vn_xcb_slot_xcb_xfixes_create_region
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_xfixes_create_region]
++   br   x16
++
++   .globl xcb_xfixes_destroy_region
++   .hidden xcb_xfixes_destroy_region
++   .type xcb_xfixes_destroy_region, %function
++xcb_xfixes_destroy_region:
++   adrp x16, vn_xcb_slot_xcb_xfixes_destroy_region
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_xfixes_destroy_region]
++   br   x16
++
++   .globl xcb_xfixes_query_version
++   .hidden xcb_xfixes_query_version
++   .type xcb_xfixes_query_version, %function
++xcb_xfixes_query_version:
++   adrp x16, vn_xcb_slot_xcb_xfixes_query_version
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_xfixes_query_version]
++   br   x16
++
++   .globl xcb_xfixes_query_version_reply
++   .hidden xcb_xfixes_query_version_reply
++   .type xcb_xfixes_query_version_reply, %function
++xcb_xfixes_query_version_reply:
++   adrp x16, vn_xcb_slot_xcb_xfixes_query_version_reply
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_xfixes_query_version_reply]
++   br   x16
++
++   .globl xcb_xfixes_set_region
++   .hidden xcb_xfixes_set_region
++   .type xcb_xfixes_set_region, %function
++xcb_xfixes_set_region:
++   adrp x16, vn_xcb_slot_xcb_xfixes_set_region
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xcb_xfixes_set_region]
++   br   x16
++
++   .globl xshmfence_alloc_shm
++   .hidden xshmfence_alloc_shm
++   .type xshmfence_alloc_shm, %function
++xshmfence_alloc_shm:
++   adrp x16, vn_xcb_slot_xshmfence_alloc_shm
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xshmfence_alloc_shm]
++   br   x16
++
++   .globl xshmfence_await
++   .hidden xshmfence_await
++   .type xshmfence_await, %function
++xshmfence_await:
++   adrp x16, vn_xcb_slot_xshmfence_await
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xshmfence_await]
++   br   x16
++
++   .globl xshmfence_map_shm
++   .hidden xshmfence_map_shm
++   .type xshmfence_map_shm, %function
++xshmfence_map_shm:
++   adrp x16, vn_xcb_slot_xshmfence_map_shm
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xshmfence_map_shm]
++   br   x16
++
++   .globl xshmfence_reset
++   .hidden xshmfence_reset
++   .type xshmfence_reset, %function
++xshmfence_reset:
++   adrp x16, vn_xcb_slot_xshmfence_reset
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xshmfence_reset]
++   br   x16
++
++   .globl xshmfence_trigger
++   .hidden xshmfence_trigger
++   .type xshmfence_trigger, %function
++xshmfence_trigger:
++   adrp x16, vn_xcb_slot_xshmfence_trigger
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xshmfence_trigger]
++   br   x16
++
++   .globl xshmfence_unmap_shm
++   .hidden xshmfence_unmap_shm
++   .type xshmfence_unmap_shm, %function
++xshmfence_unmap_shm:
++   adrp x16, vn_xcb_slot_xshmfence_unmap_shm
++   ldr  x16, [x16, #:lo12:vn_xcb_slot_xshmfence_unmap_shm]
++   br   x16
