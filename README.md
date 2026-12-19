@@ -11,6 +11,8 @@ talks to the device's native Vulkan driver (e.g. Mali ICD) as the host side.
 
 - `mesa/` — full Mesa source tree (with the modifications applied)
 - `virglrenderer/` — full virglrenderer source tree (with the modifications applied)
+- `build-helpers/` — cross build helper files (`cross.ini`, X11/xcb headers,
+  stub pkg-config `.pc` files)
 - `patches/mesa.patch`, `patches/virglrenderer.patch` — unified diffs against
   the upstream trees
 - `patches/patch_*.py` — development helper scripts kept for reference
